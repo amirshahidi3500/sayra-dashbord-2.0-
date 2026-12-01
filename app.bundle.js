@@ -1,11 +1,10 @@
 /* ==== web-native.js ==== */
 // ============================================================================
-//  web-native.js — پل اختصاصی نسخهٔ PWA (آیفون / ویندوز / مک)
-//  • جایگزین پل بومی اندروید برای کارکرد یکسان UI/UX، ورود آفلاین، نقشهٔ آفلاین و کش داده‌ها
-//  • پیامک آفلاین آیفون بدون کپی/پیست دستی (با تایید کاربر / شورت‌کات آیفون):
-//      - ارسال فرمان با پروتکل دقیق LocalCommands (RAYKA:SET,ID=...,SEQ=...) از طریق اپ Messages (یا شورت‌کات اختیاری)
-//      - خواندن پیامک بویه با دکمهٔ مستقیم داخل PWA (اجرای شورت‌کات SAYRA-Read یا اتوماسیون خودکار ?sms_in=...)
-//      - پردازش دقیق RaykaSms (تله‌متری، ACK/NACK فرمان‌ها، آلارم نشتی و باتری کم) + سینک خودکار با Supabase
+//  web-native.js — پل اختصاصی نسخهٔ PWA v3.0 (آیفون / ویندوز / مک)
+//  • حفظ کامل بویه‌های ثبت‌شده در حالت آفلاین (بدون ساخت بویه جدید یا خطای در دسترس نبودن)
+//  • ارسال فرمان آفلاین روی آیفون: باز کردن فوری اپ Messages روی سیم‌کارت همان بویه با متن آماده (کاربر فقط ارسال را می‌زند)
+//  • خواندن پیامک برای ۱ تا ۱۰۰+ بویه با سیم‌کارت‌های مختلف (آنلاین و آفلاین) با یک شورت‌کات واحد
+//  • پنجرهٔ راه‌اندازی یک‌بارهٔ شورت‌کات در اولین ورود آیفون + دکمهٔ مستقیم ساخت/نصب شورت‌کات
 // ============================================================================
 (function () {
     'use strict';
@@ -17,7 +16,9 @@
         CMDS = 'rayka_web_cmds',
         INBOX = 'rayka_web_inbox_v1',
         OUTBOX = 'rayka_web_outbox_v1',
-        SC_NAME_KEY = 'rayka_ios_sc_read';
+        SC_NAME_KEY = 'rayka_ios_sc_read',
+        SC_URL_KEY = 'rayka_ios_sc_icloud_url',
+        SC_DONE_KEY = 'rayka_ios_sc_setup_done_v1';
 
     var origVibrate = (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function')
         ? navigator.vibrate.bind(navigator) : null;
@@ -34,12 +35,30 @@
     function lang() { try { return typeof currentLang === 'function' ? currentLang() : (document.documentElement.lang || 'fa'); } catch (e) { return 'fa'; } }
     function esc(x) { return String(x == null ? '' : x).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
     function toast(m, k) { try { if (typeof sxToast === 'function') sxToast(m, k || 'ok'); } catch (e) {} }
-    function getReadShortcutName() { return (lg(SC_NAME_KEY) || 'SAYRA-Read').trim() || 'SAYRA-Read'; }
-    function setReadShortcutName(n) { var v = String(n || '').trim() || 'SAYRA-Read'; ls(SC_NAME_KEY, v); return v; }
+    function siteBase() {
+        var u = (location.origin && location.origin !== 'null') ? (location.origin + location.pathname) : ((window.RAYKA_CFG && window.RAYKA_CFG.SITE_URL) || 'https://sayra-buoy.amirsh00.ir/');
+        return u.replace(/\/?$/, '/');
+    }
+    function getReadShortcutName() {
+        var cfg = (window.RAYKA_CFG && window.RAYKA_CFG.IOS_SHORTCUT_NAME) || 'SAYRA-SMS';
+        return (lg(SC_NAME_KEY) || cfg).trim() || 'SAYRA-SMS';
+    }
+    function setReadShortcutName(n) { var v = String(n || '').trim() || 'SAYRA-SMS'; ls(SC_NAME_KEY, v); return v; }
+    function getShortcutInstallUrl() {
+        var v = (lg(SC_URL_KEY) || (window.RAYKA_CFG && window.RAYKA_CFG.IOS_SHORTCUT_URL) || '').trim();
+        return /^https:\/\/(www\.)?icloud\.com\/shortcuts\/[A-Za-z0-9_-]+/i.test(v) ? v : '';
+    }
+    function setShortcutInstallUrl(u) {
+        var v = String(u || '').trim();
+        if (!v) { ls(SC_URL_KEY, ''); return ''; }
+        if (!/^https:\/\/(www\.)?icloud\.com\/shortcuts\/[A-Za-z0-9_-]+/i.test(v)) return null;
+        ls(SC_URL_KEY, v);
+        return v;
+    }
 
     window.__RAYKA_WEB = true;
 
-    // ------------------------------------------------------------------ حافظهٔ داده (آخرین وضعیت سرور + پیامک‌های آفلاین)
+    // ------------------------------------------------------------------ حافظهٔ داده (بویه‌های ثبت‌شده + تله‌متری + هشدارها)
     var cache = jp(lg(CK), { buoys: [], telemetry: [], alerts: [], owner_id: '', at: 0 });
     if (!Array.isArray(cache.buoys)) cache.buoys = [];
     if (!Array.isArray(cache.telemetry)) cache.telemetry = [];
@@ -52,14 +71,56 @@
         }
     }
 
+    function snapshotLiveFleetToCache() {
+        try {
+            if (typeof buoysFleet === 'undefined' || !Array.isArray(buoysFleet) || !buoysFleet.length) return;
+            var owner = (typeof currentUser !== 'undefined' && currentUser) ? (currentUser.role === 'host' ? currentUser.uid : currentUser.hostUid) : (cache.owner_id || 'local');
+            var byId = {};
+            (cache.buoys || []).forEach(function (r) { if (r && r.id) byId[r.id] = r; });
+            var merged = buoysFleet.map(function (b) {
+                var old = byId[b.id] || {};
+                var sim = normDigits(b.simNumber || old.sim_number || (b.meta && b.meta.buoySim) || lg('rayka_sim_' + b.id) || '');
+                return Object.assign({}, old, {
+                    id: b.id,
+                    owner_id: old.owner_id || b.ownerId || owner,
+                    name: b.name || old.name || b.id,
+                    location_name: b.locationName || old.location_name || '—',
+                    lat: b.lat != null ? b.lat : (old.lat != null ? old.lat : 0),
+                    lon: b.lon != null ? b.lon : (old.lon != null ? old.lon : 0),
+                    meta: Object.assign({}, old.meta || {}, b.meta || {}, sim ? { buoySim: sim } : {}),
+                    pair_status: b.pairStatus || old.pair_status || 'connected',
+                    pair_error: b.pairError || old.pair_error || null,
+                    relay_phone: b.relayPhone || old.relay_phone || null,
+                    sim_number: sim || old.sim_number || ''
+                });
+            });
+            cache.buoys = merged;
+            if (owner) cache.owner_id = owner;
+            cache.at = Date.now();
+            saveCache();
+        } catch (e) {}
+    }
+
     function pull() {
         if (typeof sb === 'undefined' || !sb || !sb.from || navigator.onLine === false) return;
         if (window.__connMode && window.__connMode !== 'online') return;
         var uid = (typeof currentUser !== 'undefined' && currentUser && currentUser.uid) || '';
         if (!uid) return;
         Promise.resolve(sb.from('buoys').select('*')).then(function (r) {
-            if (!r || r.error || !Array.isArray(r.data)) return;
-            cache.buoys = r.data; cache.owner_id = uid; cache.at = Date.now();
+            if (!r || r.error || !Array.isArray(r.data) || !r.data.length) return;
+            // حفظ شماره سیم‌کارت ذخیره‌شده محلی اگر در ردیف سرور خالی باشد
+            var oldById = {};
+            cache.buoys.forEach(function (x) { if (x && x.id) oldById[x.id] = x; });
+            cache.buoys = r.data.map(function (row) {
+                var o = oldById[row.id] || {};
+                var sim = normDigits(row.sim_number || (row.meta && row.meta.buoySim) || o.sim_number || lg('rayka_sim_' + row.id) || '');
+                if (sim) {
+                    row = Object.assign({}, row, { sim_number: sim, meta: Object.assign({}, row.meta || {}, { buoySim: sim }) });
+                    ls('rayka_sim_' + row.id, sim);
+                }
+                return row;
+            });
+            cache.owner_id = uid; cache.at = Date.now();
             var ids = r.data.map(function (b) { return b.id; }), all = [];
             var jobs = ids.map(function (id) {
                 return Promise.resolve(sb.from('telemetry').select('*').eq('buoy_id', id).order('device_ts', { ascending: false }).limit(400)).then(function (t) {
@@ -87,11 +148,11 @@
         }).catch(function () {});
     }
     setInterval(pull, 90000);
-    setTimeout(pull, 6000);
-    window.addEventListener('online', function () { setTimeout(pull, 1800); });
+    setTimeout(pull, 3000);
+    window.addEventListener('online', function () { setTimeout(pull, 1500); });
     document.addEventListener('visibilitychange', function () { if (!document.hidden) setTimeout(pull, 1200); });
 
-    // ------------------------------------------------------------------ پارسر دقیق پیامک بویه (پورت ۱۰۰٪ از RaykaSms.kt)
+    // ------------------------------------------------------------------ پارسر دقیق پیامک (پشتیبانی از ۱ تا ۱۰۰+ بویه)
     var LOW_BAT_V = 6.0;
     var FUTURE_TOLERANCE_MS = 10 * 60 * 1000;
     var SEQ_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -106,6 +167,10 @@
     function cleanPhone(v) {
         var p = normDigits(v);
         return PHONE_RE.test(p) ? p : null;
+    }
+    function last10(phone) {
+        var d = normDigits(phone).replace(/\D/g, '');
+        return d.length >= 10 ? d.slice(-10) : d;
     }
     function numVal(s) {
         if (s === undefined || s === null || s === '') return null;
@@ -126,24 +191,59 @@
         var n = parseInt(String(s).trim(), 10);
         return isNaN(n) ? null : n !== 0;
     }
-    function resolveBuoyId(rawId) {
+    function allKnownBuoys() {
+        var out = [], seen = {};
+        var src = ((typeof buoysFleet !== 'undefined' && Array.isArray(buoysFleet)) ? buoysFleet : []).concat(cache.buoys || []);
+        src.forEach(function (b) {
+            if (b && b.id && !seen[b.id]) { seen[b.id] = 1; out.push(b); }
+        });
+        return out;
+    }
+    function findBuoyByPhone(senderPhone) {
+        var s10 = last10(senderPhone);
+        if (!s10 || s10.length < 10) return null;
+        var list = allKnownBuoys();
+        for (var i = 0; i < list.length; i++) {
+            var b = list[i];
+            var sim = b.sim_number || b.simNumber || (b.meta && b.meta.buoySim) || lg('rayka_sim_' + b.id) || '';
+            if (last10(sim) === s10) return b.id;
+        }
+        return null;
+    }
+    function resolveBuoyId(rawId, senderPhone) {
         var up = String(rawId || '').trim().toUpperCase();
-        if (!up) return '';
+        var list = allKnownBuoys();
         var i, b;
-        var fleets = (cache.buoys || []).concat((typeof buoysFleet !== 'undefined' && Array.isArray(buoysFleet)) ? buoysFleet : []);
-        for (i = 0; i < fleets.length; i++) {
-            b = fleets[i];
-            if (b && b.id && b.id.toUpperCase() === up) return b.id;
-        }
-        if (/^\d+$/.test(up)) {
-            var cand = 'RAYKA-' + (up.length < 2 ? '0' + up : up);
-            for (i = 0; i < fleets.length; i++) {
-                b = fleets[i];
-                if (b && b.id && b.id.toUpperCase() === cand) return b.id;
+        if (up) {
+            // ۱) تطبیق دقیق (مثل RAYKA-01 یا RAYKA-100)
+            for (i = 0; i < list.length; i++) {
+                b = list[i];
+                if (b.id.toUpperCase() === up) return b.id;
             }
-            return cand;
+            // ۲) تطبیق با شمارهٔ عددی (1 -> 01 -> RAYKA-01، یا 47 -> RAYKA-47، یا 100 -> RAYKA-100)
+            if (/^\d+$/.test(up)) {
+                var nInt = parseInt(up, 10);
+                var pad2 = nInt < 10 ? ('0' + nInt) : String(nInt);
+                for (i = 0; i < list.length; i++) {
+                    b = list[i];
+                    var bid = b.id.toUpperCase();
+                    if (bid === 'RAYKA-' + pad2 || bid === 'RAYKA-' + up || bid === 'SAYRA-' + pad2 || bid === 'SAYRA-' + up) return b.id;
+                    var tail = bid.match(/(\d+)$/);
+                    if (tail && parseInt(tail[1], 10) === nInt) return b.id;
+                }
+                return 'RAYKA-' + pad2;
+            }
+            // ۳) تطبیق پسوند یا پارت‌نامبر
+            for (i = 0; i < list.length; i++) {
+                b = list[i];
+                if (b.partNumber && String(b.partNumber).toUpperCase() === up) return b.id;
+            }
+            return up;
         }
-        return up;
+        // ۴) اگر ID نبود، از شماره سیم‌کارت فرستنده (در صورت ارسال از شورت‌کات) تشخیص بده
+        var byPh = findBuoyByPhone(senderPhone);
+        if (byPh) return byPh;
+        return '';
     }
     function fallbackBuoyId() {
         try { if (typeof appState !== 'undefined' && appState && appState.buoyId) return appState.buoyId; } catch (e) {}
@@ -151,7 +251,7 @@
         try { if (typeof buoysFleet !== 'undefined' && buoysFleet.length) return buoysFleet[0].id; } catch (e) {}
         return '';
     }
-    function parseSms(raw) {
+    function parseSms(raw, senderPhone) {
         if (!raw || typeof raw !== 'string') return null;
         var trimmed = raw.trim();
         var m = trimmed.match(/RA[IY]KA:[^\r\n]*/i);
@@ -164,7 +264,7 @@
             if (idx === -1) return;
             kv[part.slice(0, idx).trim().toUpperCase()] = part.slice(idx + 1).trim();
         });
-        var id = resolveBuoyId(kv.ID || '');
+        var id = resolveBuoyId(kv.ID || '', senderPhone);
         if (!id && hasPrefix && (kv.WIFI !== undefined || kv.DASH !== undefined || kv.AP !== undefined || kv.DISP !== undefined || kv.DISPLAY !== undefined || kv.SKT !== undefined || kv.RS485 !== undefined || kv.ROBOT !== undefined || kv.PWR !== undefined || kv.POWER !== undefined || kv.FAN !== undefined || kv.MISSION !== undefined || kv.INT !== undefined || kv.RELAYS !== undefined || kv.ACK !== undefined || kv.NACK !== undefined || kv.ALERT !== undefined)) {
             id = fallbackBuoyId();
         }
@@ -185,7 +285,6 @@
         var ms = Date.UTC(2000 + parseInt(t.slice(0, 2), 10), parseInt(t.slice(2, 4), 10) - 1, parseInt(t.slice(4, 6), 10), parseInt(t.slice(6, 8), 10), parseInt(t.slice(8, 10), 10), 0);
         return isNaN(ms) ? null : new Date(ms).toISOString();
     }
-    // استخراج تغییرات وضعیت کلیدها و تنظیمات از پیامک تأییدیهٔ بویه (چه خودمان زده باشیم چه کاربر دیگر)
     function extractStatePatch(p) {
         var kv = p.kv || {}, patch = {}, changed = [];
         var wv = flagVal(kv.WIFI !== undefined ? kv.WIFI : (kv.DASH !== undefined ? kv.DASH : kv.AP));
@@ -216,7 +315,7 @@
         }
         return changed.length ? { patch: patch, changed: changed } : null;
     }
-    function applyLivePatchToUi(buoyId, patch) {
+    function applyLivePatchToUi(buoyId, patch, syncOnline) {
         if (!patch || !buoyId) return;
         try {
             if (typeof buoysFleet !== 'undefined' && Array.isArray(buoysFleet)) {
@@ -237,6 +336,10 @@
                             if (wt) wt.checked = !!patch.wifi;
                         }
                     }
+                    // در حالت آنلاین نیز وضعیت کلیدها را با Supabase همگام کن
+                    if (syncOnline && navigator.onLine && (!window.__connMode || window.__connMode === 'online') && typeof saveBuoyMeta === 'function') {
+                        try { saveBuoyMeta(b); } catch (e) {}
+                    }
                 }
             }
             if (patch.fan) {
@@ -244,7 +347,7 @@
             }
         } catch (e) {}
     }
-    function formatStateSummary(changes) {
+    function formatStateSummary(buoyId, changes) {
         if (!changes || !changes.length) return '';
         var l = lang();
         var L = {
@@ -252,9 +355,11 @@
             en: { wifi: 'Wi-Fi', display: 'Display', rs485: 'RS485', robot: 'Buoy', fan: 'Fan', interval: 'Interval', mission: 'Mission', relays: 'Numbers', on: 'ON', off: 'OFF', upd: 'updated' },
             ar: { wifi: 'الواي فاي', display: 'الشاشة', rs485: 'مقبس RS485', robot: 'العوامة', fan: 'المروحة', interval: 'الفترة', mission: 'المهمة', relays: 'الأرقام', on: 'تشغيل', off: 'إيقاف', upd: 'تم التحديث' }
         }[l] || {};
-        return changes.map(function (c) {
+        var b = findBuoy(buoyId);
+        var prefix = (b && b.name ? (b.name + ' (' + buoyId + '): ') : (buoyId ? buoyId + ': ' : ''));
+        return prefix + changes.map(function (c) {
             var nm = L[c.k] || c.k;
-            if (typeof c.v === 'boolean') return nm + ': ' + (c.v ? L.on : L.off);
+            if (typeof c.v === 'boolean') return nm + ' ' + (c.v ? L.on : L.off);
             return nm + ' ' + L.upd;
         }).join(' · ');
     }
@@ -309,7 +414,7 @@
         return out;
     }
 
-    // ------------------------------------------------------------------ ساخت فرمان پیامکی آفلاین (پورت ۱۰۰٪ از LocalCommands.kt)
+    // ------------------------------------------------------------------ ساخت فرمان پیامکی آفلاین + باز کردن مستقیم اپ Messages
     function newSeq() {
         var out = '', i;
         var arr = new Uint8Array(5);
@@ -327,6 +432,21 @@
         var sep = isIOS() ? '&' : '?';
         return 'sms:' + encodeURIComponent(phone) + sep + 'body=' + encodeURIComponent(message);
     }
+    function openNativeSms(phone, message) {
+        if (!phone || !message) return false;
+        try {
+            var href = buildSmsHref(phone, message);
+            var a = document.createElement('a');
+            a.href = href;
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            if (origAnchorClick) origAnchorClick.call(a); else a.click();
+            setTimeout(function () { try { a.remove(); } catch (e) {} }, 300);
+            return true;
+        } catch (e) {
+            try { location.href = buildSmsHref(phone, message); return true; } catch (x) { return false; }
+        }
+    }
     function buildReadShortcutHref(name) {
         return 'shortcuts://run-shortcut?name=' + encodeURIComponent(name || getReadShortcutName());
     }
@@ -337,6 +457,7 @@
             var nm = Object.assign({}, b.meta || {}, patch);
             var nb = Object.assign({}, b, { meta: nm });
             if (typeof patch.relayPhone === 'string') nb.relay_phone = patch.relayPhone;
+            if (typeof patch.buoySim === 'string' && patch.buoySim) nb.sim_number = patch.buoySim;
             return nb;
         });
         var d = jp(lg(DIRTY), []);
@@ -346,18 +467,46 @@
     }
     function findBuoy(buoyId) {
         var i;
-        for (i = 0; i < cache.buoys.length; i++) if (cache.buoys[i].id === buoyId) return cache.buoys[i];
         if (typeof buoysFleet !== 'undefined' && Array.isArray(buoysFleet)) {
             for (i = 0; i < buoysFleet.length; i++) if (buoysFleet[i].id === buoyId) return buoysFleet[i];
         }
+        for (i = 0; i < cache.buoys.length; i++) if (cache.buoys[i].id === buoyId) return cache.buoys[i];
         return null;
+    }
+    function getBuoySim(buoy) {
+        if (!buoy) return '';
+        var cRow = null;
+        for (var i = 0; i < cache.buoys.length; i++) if (cache.buoys[i].id === buoy.id) { cRow = cache.buoys[i]; break; }
+        return normDigits(
+            buoy.sim_number || buoy.simNumber ||
+            (buoy.meta && buoy.meta.buoySim) ||
+            (cRow && (cRow.sim_number || (cRow.meta && cRow.meta.buoySim))) ||
+            lg('rayka_sim_' + buoy.id) || ''
+        );
+    }
+    function saveBuoySim(buoyId, sim) {
+        var clean = cleanPhone(sim);
+        if (!clean || !buoyId) return null;
+        ls('rayka_sim_' + buoyId, clean);
+        mergeBuoyMeta(buoyId, { buoySim: clean });
+        try {
+            if (typeof buoysFleet !== 'undefined' && Array.isArray(buoysFleet)) {
+                var b = buoysFleet.find(function (x) { return x.id === buoyId; });
+                if (b) { b.simNumber = clean; b.meta = Object.assign({}, b.meta || {}, { buoySim: clean }); }
+            }
+        } catch (e) {}
+        return clean;
     }
 
     function createLocalCommand(body) {
-        var buoyId = String((body && body.buoy_id) || '').trim();
+        var buoyId = String((body && body.buoy_id) || fallbackBuoyId() || '').trim();
         var kind = String((body && body.kind) || '');
         if (!buoyId) return [400, { error: 'buoy_id is required' }];
         var buoy = findBuoy(buoyId);
+        if (!buoy) {
+            snapshotLiveFleetToCache();
+            buoy = findBuoy(buoyId) || allKnownBuoys()[0] || null;
+        }
         if (!buoy) return [404, { error: 'Buoy not found' }];
 
         var parts = [], key = kind, patch = {};
@@ -400,11 +549,6 @@
             parts.push('RELAYS=' + ordered.join(';'));
             patch.recipients = list; patch.mainIdx = mainIdx; patch.relayPhone = main;
             key = 'relays';
-            var pst = buoy.pair_status || buoy.pairStatus || 'connected';
-            if (pst !== 'connected') {
-                mergeBuoyMeta(buoyId, patch);
-                return [200, { ok: true, state: 'saved_no_sms' }];
-            }
         } else if (kind === 'fan') {
             var m = Math.max(0, Math.min(1, parseInt(body.m, 10) || 0));
             var a = Math.max(0, Math.min(1, body.a === undefined ? 1 : (parseInt(body.a, 10) || 0)));
@@ -414,25 +558,23 @@
             parts.push('FAN=' + m + ':' + a + ':' + pc + ':' + l + ':' + fon);
             patch.fan = { m: m, a: a, p: pc, l: l, on: fon };
         } else if (kind === 'wifi') {
-            parts.push('WIFI=' + b01(body.on !== false));
+            var won = body.on !== false;
+            parts.push('WIFI=' + b01(won));
+            patch.wifi = won;
         } else if (kind === 'telem') {
             parts.push('TELEM=1');
         } else {
             return [400, { error: 'Unknown kind' }];
         }
 
-        var pairSt = buoy.pair_status || buoy.pairStatus || 'connected';
-        if (pairSt !== 'connected') return [200, { ok: false, state: 'not_connected' }];
-        var sim = normDigits(buoy.sim_number || (buoy.meta && buoy.meta.buoySim) || '');
-        if (!sim) return [200, { ok: false, state: 'no_sim' }];
-
         var seq = newSeq();
         var message = 'RAYKA:SET,ID=' + buoy.id + ',SEQ=' + seq + ',' + parts.join(',');
         if (message.length > 160) return [200, { ok: false, state: 'too_long' }];
 
+        var sim = getBuoySim(buoy);
         var now = Date.now(), id = 'lc-' + now + '-' + seq;
         var row = {
-            id: id, buoy_id: buoy.id, kind: 'set', phone: sim, message: message,
+            id: id, buoy_id: buoy.id, kind: 'set', phone: sim || '—', message: message,
             status: 'sent', error: null, cmd_key: key, seq: seq,
             payload: { patch: patch }, created_at: new Date(now).toISOString(), acked_at: null
         };
@@ -441,51 +583,74 @@
         ls(CMDS, JSON.stringify(all.slice(-100)));
 
         var out = jp(lg(OUTBOX), []);
-        out.unshift({ id: id, phone: sim, body: message, fetchedAt: now, sentAt: now, mode: 'pwa_sms', status: 'SENT', seq: seq, buoy_id: buoy.id });
+        out.unshift({ id: id, phone: sim || '—', body: message, fetchedAt: now, sentAt: now, mode: 'pwa_sms', status: 'SENT', seq: seq, buoy_id: buoy.id });
         ls(OUTBOX, JSON.stringify(out.slice(0, 150)));
 
-        setTimeout(function () { showSmsComposerSheet(sim, message, seq, buoy.id); }, 40);
+        if (sim) {
+            // باز کردن فوری صفحهٔ پیامک آیفون روی سیم‌کارت همین بویه با متن آماده (کاربر فقط ارسال را بزند)
+            openNativeSms(sim, message);
+            showSmsComposerSheet(sim, message, seq, buoy.id, false);
+        } else {
+            // اگر شماره سیم‌کارت این بویه هنوز کش نشده بود، خطای ناموفق نده؛ مستقیم بپرس و ذخیره کن و Messages را باز کن
+            showSmsComposerSheet('', message, seq, buoy.id, true);
+        }
 
         return [200, { ok: true, state: 'queued', command_id: id, seq: seq, sms_phone: sim, sms_body: message }];
     }
 
-    // ------------------------------------------------------------------ پنجرهٔ تایید ارسال فرمان (Messages + خواندن ACK با شورت‌کات، بدون کپی)
+    // ------------------------------------------------------------------ پنجرهٔ کمکی ارسال فرمان + ورود سیم‌کارت در صورت نبود
     var smsSheet = null;
     function ensureSmsSheetCss() {
         if (document.getElementById('sx-wsms-css')) return;
         var st = document.createElement('style');
         st.id = 'sx-wsms-css';
         st.textContent =
-            '#sx-wsms-ov{position:fixed;inset:0;z-index:10090;display:none;align-items:flex-end;justify-content:center;background:rgba(2,6,23,.58);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);padding:12px}' +
-            '#sx-wsms-ov.show{display:flex}' +
-            '#sx-wsms-box{width:min(100%,460px);border-radius:24px;padding:16px 16px calc(env(safe-area-inset-bottom,0px) + 16px);background:linear-gradient(170deg,rgba(30,41,59,.97),rgba(15,23,42,.99));border:1px solid rgba(56,189,248,.35);box-shadow:0 20px 60px rgba(0,0,0,.6);color:#f1f5f9;transform:translateY(24px);opacity:0;transition:transform .38s cubic-bezier(.22,1,.36,1),opacity .28s ease}' +
-            '#sx-wsms-ov.in #sx-wsms-box{transform:none;opacity:1}' +
-            'html[data-bs-theme=light] #sx-wsms-box{background:linear-gradient(170deg,#fff,#eef4fb);color:#0f172a;border-color:#9fb6d4}' +
+            '#sx-wsms-ov,#sx-ios-onb{position:fixed;inset:0;z-index:10090;display:none;align-items:flex-end;justify-content:center;background:rgba(2,6,23,.62);-webkit-backdrop-filter:blur(5px);backdrop-filter:blur(5px);padding:12px}' +
+            '#sx-ios-onb{align-items:center;z-index:10100}' +
+            '#sx-wsms-ov.show,#sx-ios-onb.show{display:flex}' +
+            '#sx-wsms-box,#sx-ios-onb .box{width:min(100%,450px);border-radius:24px;padding:18px 16px calc(env(safe-area-inset-bottom,0px) + 16px);background:linear-gradient(170deg,rgba(30,41,59,.97),rgba(15,23,42,.99));border:1px solid rgba(56,189,248,.38);box-shadow:0 24px 60px rgba(0,0,0,.62);color:#f1f5f9;transform:translateY(24px);opacity:0;transition:transform .38s cubic-bezier(.22,1,.36,1),opacity .28s ease}' +
+            '#sx-wsms-ov.in #sx-wsms-box,#sx-ios-onb.in .box{transform:none;opacity:1}' +
+            'html[data-bs-theme=light] #sx-wsms-box,html[data-bs-theme=light] #sx-ios-onb .box{background:linear-gradient(170deg,#fff,#eef4fb);color:#0f172a;border-color:#9fb6d4}' +
             '#sx-wsms-box .code{direction:ltr;word-break:break-all;font-family:monospace;font-size:.76rem;padding:9px 10px;border-radius:12px;background:rgba(148,163,184,.14);border:1px solid rgba(148,163,184,.25);margin:8px 0 12px}' +
-            '#sx-wsms-box .acts{display:flex;flex-direction:column;gap:8px}';
+            '#sx-wsms-box .acts,#sx-ios-onb .acts{display:flex;flex-direction:column;gap:8px}';
         document.head.appendChild(st);
     }
     var SMT = {
         fa: {
-            t: 'ارسال پیامک فرمان به بویه',
-            d: 'برای ارسال این فرمان در حالت آفلاین، دکمهٔ زیر را بزنید تا اپ Messages با شمارهٔ بویه و متن آماده باز شود و شما ارسال را تایید کنید:',
-            open: 'باز کردن Messages و ارسال',
+            t: 'پیامک فرمان آمادهٔ ارسال است',
+            d: 'اپ پیامک آیفون (Messages) روی سیم‌کارت این بویه باز شد؛ فقط دکمهٔ ارسال را بزنید. اگر باز نشد دکمهٔ زیر را لمس کنید:',
+            needSimT: 'شمارهٔ سیم‌کارت بویه لازم است',
+            needSimD: 'شمارهٔ سیم‌کارت این بویه در حافظهٔ آفلاین پیدا نشد. یک بار وارد کنید تا ذخیره شود و مستقیم اپ پیامک باز شود:',
+            simPh: '09xxxxxxxxx',
+            simBad: 'شماره موبایل معتبر نیست (۱۰ تا ۱۵ رقم)',
+            saveAndSend: 'ذخیره و باز کردن Messages',
+            open: 'باز کردن دوباره Messages',
             readAck: 'خواندن پیامک تأیید بویه (شورت‌کات)',
             close: 'بستن',
             phone: 'شماره بویه'
         },
         en: {
-            t: 'Send command SMS to buoy',
-            d: 'To send this command offline, tap below to open Messages with the buoy SIM and ready command, then confirm Send:',
-            open: 'Open Messages & Send',
+            t: 'Command SMS ready to send',
+            d: 'Messages opened for this buoy SIM — just tap Send. If it did not open automatically, tap below:',
+            needSimT: 'Buoy SIM number needed',
+            needSimD: 'This buoy SIM is not cached offline yet. Enter it once to save and open Messages immediately:',
+            simPh: '09xxxxxxxxx',
+            simBad: 'Invalid mobile number (10-15 digits)',
+            saveAndSend: 'Save & Open Messages',
+            open: 'Open Messages again',
             readAck: 'Read buoy ACK SMS (Shortcut)',
             close: 'Close',
             phone: 'Buoy SIM'
         },
         ar: {
-            t: 'إرسال أمر SMS إلى العوامة',
-            d: 'لإرسال هذا الأمر دون اتصال، اضغط أدناه لفتح تطبيق الرسائل بالرقم والنص الجاهز ثم أكّد الإرسال:',
-            open: 'فتح الرسائل والإرسال',
+            t: 'رسالة الأمر جاهزة للإرسال',
+            d: 'تم فتح تطبيق الرسائل على رقم هذه العوامة؛ اضغط إرسال فقط. وإن لم يُفتح اضغط أدناه:',
+            needSimT: 'رقم شريحة العوامة مطلوب',
+            needSimD: 'رقم شريحة هذه العوامة غير محفوظ محلياً بعد. أدخله مرة واحدة لحفظه وفتح الرسائل فوراً:',
+            simPh: '09xxxxxxxxx',
+            simBad: 'رقم الجوال غير صالح (10-15 رقماً)',
+            saveAndSend: 'حفظ وفتح الرسائل',
+            open: 'فتح الرسائل مجدداً',
             readAck: 'قراءة رسالة تأكيد العوامة (Shortcut)',
             close: 'إغلاق',
             phone: 'رقم العوامة'
@@ -493,7 +658,7 @@
     };
     function smt(k) { return (SMT[lang()] || SMT.fa)[k]; }
 
-    function showSmsComposerSheet(phone, message, seq, buoyId) {
+    function showSmsComposerSheet(phone, message, seq, buoyId, askSim) {
         ensureSmsSheetCss();
         if (!smsSheet) {
             smsSheet = document.createElement('div');
@@ -502,28 +667,46 @@
             document.body.appendChild(smsSheet);
             smsSheet.addEventListener('click', function (e) { if (e.target === smsSheet) hideSmsSheet(); });
         }
-        var href = buildSmsHref(phone, message);
         var box = smsSheet.firstChild;
-        box.innerHTML =
-            '<div class="d-flex justify-content-between align-items-center mb-1">' +
-              '<h6 class="fw-bold mb-0"><i class="fa-solid fa-paper-plane text-info me-2"></i>' + esc(smt('t')) + '</h6>' +
-              '<span class="badge bg-warning text-dark" dir="ltr">SEQ: ' + esc(seq || '—') + '</span>' +
-            '</div>' +
-            '<p class="small text-muted mb-2" style="line-height:1.6">' + esc(smt('d')) + '</p>' +
-            '<div class="small text-muted">' + esc(smt('phone')) + ': <b dir="ltr">' + esc(phone) + '</b> · <span dir="ltr">' + esc(buoyId || '') + '</span></div>' +
-            '<div class="code">' + esc(message) + '</div>' +
-            '<div class="acts">' +
-              '<a class="btn btn-success w-100" id="sx-wsms-go" href="' + esc(href) + '"><i class="fa-solid fa-comment-sms me-2"></i>' + esc(smt('open')) + '</a>' +
-              '<button type="button" class="btn btn-outline-info btn-sm w-100" id="sx-wsms-ack"><i class="fa-solid fa-bolt me-1"></i>' + esc(smt('readAck')) + '</button>' +
-              '<button type="button" class="btn btn-sm btn-link text-muted" id="sx-wsms-close">' + esc(smt('close')) + '</button>' +
-            '</div>';
-
-        box.querySelector('#sx-wsms-ack').onclick = function () {
-            hideSmsSheet();
-            readViaShortcut();
-        };
-        box.querySelector('#sx-wsms-close').onclick = hideSmsSheet;
-
+        if (askSim) {
+            box.innerHTML =
+                '<div class="d-flex justify-content-between align-items-center mb-1">' +
+                  '<h6 class="fw-bold mb-0"><i class="fa-solid fa-sim-card text-warning me-2"></i>' + esc(smt('needSimT')) + '</h6>' +
+                  '<span class="badge bg-info text-dark" dir="ltr">' + esc(buoyId || '') + '</span>' +
+                '</div>' +
+                '<p class="small text-muted mb-2" style="line-height:1.6">' + esc(smt('needSimD')) + '</p>' +
+                '<input class="form-control mb-2" dir="ltr" inputmode="tel" type="tel" id="sx-wsms-sim" placeholder="' + esc(smt('simPh')) + '">' +
+                '<div class="code">' + esc(message) + '</div>' +
+                '<div class="acts">' +
+                  '<button type="button" class="btn btn-success w-100" id="sx-wsms-savego"><i class="fa-solid fa-comment-sms me-2"></i>' + esc(smt('saveAndSend')) + '</button>' +
+                  '<button type="button" class="btn btn-sm btn-link text-muted" id="sx-wsms-close">' + esc(smt('close')) + '</button>' +
+                '</div>';
+            box.querySelector('#sx-wsms-savego').onclick = function () {
+                var val = (box.querySelector('#sx-wsms-sim').value || '').trim();
+                var saved = saveBuoySim(buoyId, val);
+                if (!saved) { toast(smt('simBad'), 'err'); return; }
+                openNativeSms(saved, message);
+                showSmsComposerSheet(saved, message, seq, buoyId, false);
+            };
+            box.querySelector('#sx-wsms-close').onclick = hideSmsSheet;
+        } else {
+            var href = buildSmsHref(phone, message);
+            box.innerHTML =
+                '<div class="d-flex justify-content-between align-items-center mb-1">' +
+                  '<h6 class="fw-bold mb-0"><i class="fa-solid fa-paper-plane text-info me-2"></i>' + esc(smt('t')) + '</h6>' +
+                  '<span class="badge bg-warning text-dark" dir="ltr">SEQ: ' + esc(seq || '—') + '</span>' +
+                '</div>' +
+                '<p class="small text-muted mb-2" style="line-height:1.6">' + esc(smt('d')) + '</p>' +
+                '<div class="small text-muted">' + esc(smt('phone')) + ': <b dir="ltr">' + esc(phone) + '</b> · <span dir="ltr">' + esc(buoyId || '') + '</span></div>' +
+                '<div class="code">' + esc(message) + '</div>' +
+                '<div class="acts">' +
+                  '<a class="btn btn-success w-100" id="sx-wsms-go" href="' + esc(href) + '"><i class="fa-solid fa-comment-sms me-2"></i>' + esc(smt('open')) + '</a>' +
+                  '<button type="button" class="btn btn-outline-info btn-sm w-100" id="sx-wsms-ack"><i class="fa-solid fa-bolt me-1"></i>' + esc(smt('readAck')) + '</button>' +
+                  '<button type="button" class="btn btn-sm btn-link text-muted" id="sx-wsms-close">' + esc(smt('close')) + '</button>' +
+                '</div>';
+            box.querySelector('#sx-wsms-ack').onclick = function () { hideSmsSheet(); readViaShortcut(); };
+            box.querySelector('#sx-wsms-close').onclick = hideSmsSheet;
+        }
         smsSheet.classList.add('show');
         requestAnimationFrame(function () { requestAnimationFrame(function () { smsSheet.classList.add('in'); }); });
     }
@@ -533,7 +716,98 @@
         setTimeout(function () { if (smsSheet) smsSheet.classList.remove('show'); }, 320);
     }
 
-    // ------------------------------------------------------------------ ورود و پردازش پیامک بویه (تله‌متری + ACK/NACK + هشدار)
+    // ------------------------------------------------------------------ راه‌اندازی و نصب خودکار شورت‌کات در آیفون
+    var ONB = {
+        fa: {
+            t: 'راه‌اندازی دریافت خودکار پیامک بویه‌ها (آیفون)',
+            d: 'برای اینکه آیفون به‌محض رسیدن پیامک از هر بویه (۱ تا ۱۰۰+ بویه با سیم‌کارت‌های مختلف) آن را مستقیم وارد داشبورد کند، شورت‌کات سایرا را یک بار روی گوشی نصب کنید.',
+            btnInstall: 'باز کردن Shortcuts و نصب شورت‌کات',
+            btnGuide: 'مشاهدهٔ تنظیمات شورت‌کات',
+            btnDone: 'قبلاً انجام دادم',
+            btnLater: 'بعداً',
+            openingIcloud: 'در حال باز کردن صفحهٔ نصب شورت‌کات در آیفون…',
+            openingCreate: 'اپ Shortcuts آیفون باز شد و آدرس گیرندهٔ سایرا آمادهٔ جایگذاری است.'
+        },
+        en: {
+            t: 'Set up automatic buoy SMS on iPhone',
+            d: 'So iPhone automatically sends every incoming buoy SMS (from 1 to 100+ buoys with different SIMs) straight into this dashboard, install the SAYRA Shortcut once.',
+            btnInstall: 'Open Shortcuts & Install',
+            btnGuide: 'Open Shortcut settings',
+            btnDone: 'Already done',
+            btnLater: 'Later',
+            openingIcloud: 'Opening iPhone Shortcut installer…',
+            openingCreate: 'Opened iPhone Shortcuts editor (SAYRA receiver URL copied).'
+        },
+        ar: {
+            t: 'إعداد استقبال رسائل العوامات تلقائياً على آيفون',
+            d: 'ليقوم آيفون فور وصول رسالة من أي عوامة (١ إلى ١٠٠+ عوامة بشرائح مختلفة) بإرسالها مباشرة إلى اللوحة، ثبّت اختصار سايرا مرة واحدة.',
+            btnInstall: 'فتح Shortcuts وتثبيت الاختصار',
+            btnGuide: 'عرض إعدادات الاختصار',
+            btnDone: 'تم الإعداد مسبقاً',
+            btnLater: 'لاحقاً',
+            openingIcloud: 'جارٍ فتح صفحة تثبيت الاختصار…',
+            openingCreate: 'تم فتح محرر Shortcuts على آيفون ونسخ رابط سايرا.'
+        }
+    };
+    function onbt(k) { return (ONB[lang()] || ONB.fa)[k]; }
+
+    function openShortcutInstaller() {
+        var icloud = getShortcutInstallUrl();
+        var recvUrl = siteBase() + '?sms_in=';
+        if (icloud) {
+            toast(onbt('openingIcloud'), 'ok');
+            try { window.open(icloud, '_blank'); } catch (e) { location.href = icloud; }
+            return;
+        }
+        // اگر هنوز لینک iCloud ثبت نشده، لینک گیرنده را آماده کپی و مستقیم صفحهٔ ساخت شورت‌کات آیفون را باز کن
+        try { if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(recvUrl); } catch (e) {}
+        toast(onbt('openingCreate'), 'ok');
+        try { location.href = 'shortcuts://create-shortcut'; } catch (e) {}
+    }
+
+    var onbShownThisSession = false;
+    function maybeShowIosFirstRunPrompt() {
+        if (onbShownThisSession || !isIOS() || lg(SC_DONE_KEY) === '1') return;
+        try { if (!(typeof currentUser !== 'undefined' && currentUser && currentUser.role === 'host')) return; } catch (e) { return; }
+        var sh = document.getElementById('app-shell');
+        if (!sh || sh.offsetParent === null) return;
+        onbShownThisSession = true;
+        ensureSmsSheetCss();
+        var ov = document.getElementById('sx-ios-onb');
+        if (!ov) {
+            ov = document.createElement('div');
+            ov.id = 'sx-ios-onb';
+            ov.innerHTML = '<div class="box" role="dialog" aria-modal="true"></div>';
+            document.body.appendChild(ov);
+        }
+        var box = ov.firstChild;
+        box.innerHTML =
+            '<div class="text-center mb-2"><i class="fa-solid fa-wand-magic-sparkles text-info" style="font-size:2rem"></i></div>' +
+            '<h6 class="fw-bold text-center mb-2">' + esc(onbt('t')) + '</h6>' +
+            '<p class="small text-muted text-center mb-3" style="line-height:1.7">' + esc(onbt('d')) + '</p>' +
+            '<div class="acts">' +
+              '<button type="button" class="btn btn-primary w-100" id="sx-onb-go"><i class="fa-solid fa-bolt me-2"></i>' + esc(onbt('btnInstall')) + '</button>' +
+              '<button type="button" class="btn btn-outline-info btn-sm w-100" id="sx-onb-guide"><i class="fa-solid fa-sliders me-1"></i>' + esc(onbt('btnGuide')) + '</button>' +
+              '<div class="d-flex justify-content-between mt-1">' +
+                '<button type="button" class="btn btn-sm btn-link text-success" id="sx-onb-done">' + esc(onbt('btnDone')) + '</button>' +
+                '<button type="button" class="btn btn-sm btn-link text-muted" id="sx-onb-later">' + esc(onbt('btnLater')) + '</button>' +
+              '</div>' +
+            '</div>';
+        function closeOnb(markDone) {
+            if (markDone) ls(SC_DONE_KEY, '1');
+            ov.classList.remove('in');
+            setTimeout(function () { ov.classList.remove('show'); }, 300);
+        }
+        box.querySelector('#sx-onb-go').onclick = function () { closeOnb(true); openShortcutInstaller(); };
+        box.querySelector('#sx-onb-guide').onclick = function () { closeOnb(false); try { if (typeof showSection === 'function') showSection('relay-settings'); } catch (e) {} };
+        box.querySelector('#sx-onb-done').onclick = function () { closeOnb(true); };
+        box.querySelector('#sx-onb-later').onclick = function () { closeOnb(false); };
+        ov.classList.add('show');
+        requestAnimationFrame(function () { requestAnimationFrame(function () { ov.classList.add('in'); }); });
+    }
+    setInterval(maybeShowIosFirstRunPrompt, 3500);
+
+    // ------------------------------------------------------------------ ورود و پردازش پیامک بویه (۱ تا ۱۰۰+ بویه، آنلاین و آفلاین)
     function processAckNack(p) {
         if (!p.ack && !p.nack) return false;
         var seq = p.ack || p.nack;
@@ -561,7 +835,6 @@
     function extractRaykaLines(rawText) {
         var text = String(rawText || '').trim();
         if (!text) return [];
-        // جدا کردن تک‌تک پیامک‌های RAYKA: یا RAIKA: حتی اگر پشت هم در یک خط باشند
         var matches = text.match(/RA[IY]KA:[\s\S]*?(?=(?:RA[IY]KA:)|$)/gi);
         if (matches && matches.length) {
             return matches.map(function (s) { return s.replace(/[\r\n]+/g, ' ').trim(); }).filter(Boolean);
@@ -571,17 +844,18 @@
 
     function importSms(rawText, sender) {
         var lines = extractRaykaLines(rawText);
-        if (!lines.length) return { ok: false, count: 0, telem: 0, acks: 0, alerts: 0 };
+        if (!lines.length) return { ok: false, count: 0, telem: 0, acks: 0, states: 0, alerts: 0 };
 
         var now = Date.now();
         var inbox = jp(lg(INBOX), []);
-        var count = 0, telem = 0, acks = 0, states = 0, alertsAdded = 0, lastTelRow = null;
+        var count = 0, telem = 0, acks = 0, states = 0, alertsAdded = 0, lastTelRow = null, lastBuoyId = '';
         var stateUpdates = [], allChanges = [];
 
         lines.forEach(function (line, idx) {
-            var p = parseSms(line);
+            var p = parseSms(line, sender);
             if (!p) return;
             count++;
+            lastBuoyId = p.id;
             var recvMs = now + idx;
 
             var dupInbox = inbox.some(function (m) { return m.body === p.raw && Math.abs((m.receivedAt || 0) - recvMs) < 10000; });
@@ -600,7 +874,6 @@
 
             if (processAckNack(p)) acks++;
 
-            // اعمال فوری تغییرات کلیدها و تنظیمات از پیامک تأییدیهٔ بویه (حتی اگر کاربر دیگری فرمان داده باشد)
             if (!p.nack) {
                 var sp = extractStatePatch(p);
                 if (sp) {
@@ -633,23 +906,17 @@
                 hits.forEach(function (hit) {
                     var aid = 'local-' + recvMs + '-' + hit.kind;
                     var aRow = {
-                        id: aid,
-                        owner_id: owner,
-                        buoy_id: p.id,
-                        kind: hit.kind,
-                        lat: row ? row.lat : null,
-                        lon: row ? row.lon : null,
+                        id: aid, owner_id: owner, buoy_id: p.id, kind: hit.kind,
+                        lat: row ? row.lat : null, lon: row ? row.lon : null,
                         battery_voltage: row ? row.battery_voltage : null,
                         solar_voltage: row ? row.solar_voltage : null,
-                        temp_ext: row ? row.temp_ext : null,
-                        hum_int: row ? row.hum_int : null,
+                        temp_ext: row ? row.temp_ext : null, hum_int: row ? row.hum_int : null,
                         rssi: row ? row.rssi : null,
                         device_ts: row ? row.device_ts : new Date(recvMs).toISOString(),
                         raw_sms: p.raw,
                         created_at: new Date(recvMs).toISOString(),
                         updated_at: new Date(recvMs).toISOString(),
-                        acked_at: null,
-                        acked_by: null
+                        acked_at: null, acked_by: null
                     };
                     cache.alerts.unshift(aRow);
                     alertsAdded++;
@@ -658,15 +925,15 @@
             }
         });
 
-        var summary = formatStateSummary(allChanges);
+        var summary = formatStateSummary(lastBuoyId, allChanges);
         if (count > 0) {
             ls(INBOX, JSON.stringify(inbox.slice(0, 200)));
             saveCache();
             applyImportedNow(lastTelRow, stateUpdates);
-            try { window.dispatchEvent(new CustomEvent('rayka-web-sms', { detail: { count: count, telem: telem, acks: acks, states: states, summary: summary, alerts: alertsAdded } })); } catch (e) {}
+            try { window.dispatchEvent(new CustomEvent('rayka-web-sms', { detail: { count: count, telem: telem, acks: acks, states: states, buoyId: lastBuoyId, summary: summary, alerts: alertsAdded } })); } catch (e) {}
         }
 
-        return { ok: count > 0, count: count, telem: telem, acks: acks, states: states, summary: summary, alerts: alertsAdded };
+        return { ok: count > 0, count: count, telem: telem, acks: acks, states: states, buoyId: lastBuoyId, summary: summary, alerts: alertsAdded };
     }
 
     function applyImportedNow(lastTelRow, stateUpdates) {
@@ -676,11 +943,12 @@
             var ready = (typeof buoysFleet !== 'undefined' && Array.isArray(buoysFleet) && buoysFleet.length > 0);
             if (!ready && tries < 30) { setTimeout(run, 300); return; }
             try {
+                var isOnline = !window.__connMode || window.__connMode === 'online';
                 if (Array.isArray(stateUpdates) && stateUpdates.length) {
-                    stateUpdates.forEach(function (u) { applyLivePatchToUi(u.id, u.patch); });
+                    stateUpdates.forEach(function (u) { applyLivePatchToUi(u.id, u.patch, isOnline); });
                 }
                 if (window.__raykaOnSms) window.__raykaOnSms();
-                if (lastTelRow && (!window.__connMode || window.__connMode === 'online') && typeof window.applyTelemetryToBuoy === 'function') {
+                if (lastTelRow && isOnline && typeof window.applyTelemetryToBuoy === 'function') {
                     window.applyTelemetryToBuoy(lastTelRow, { alreadyOnServer: false });
                     if (navigator.onLine && typeof window.syncPendingTelemetryToServer === 'function') {
                         window.syncPendingTelemetryToServer();
@@ -693,10 +961,10 @@
 
     var READ_TX = {
         fa: {
-            ok: 'پیامک بویه با موفقیت خوانده و روی داشبورد اعمال شد ({n} پیامک)',
+            ok: 'پیامک بویه خوانده و روی داشبورد اعمال شد ({n} پیامک)',
             ackOk: 'تأیید بویه (ACK) دریافت و اعمال شد',
             bad: 'پیامک معتبر سایرا (RAYKA:...) در ورودی پیدا نشد',
-            askRun: 'اجرای شورت‌کات «{name}» برای خواندن پیامک‌های بویه؟\nدر مرحلهٔ بعد روی گوشی اجازهٔ اجرا را تایید کنید.',
+            askRun: 'اجرای شورت‌کات «{name}» برای خواندن پیامک‌های بویه‌ها؟',
             launching: 'در حال اجرای شورت‌کات «{name}»…',
             fileOk: '{n} پیامک از فایل خوانده و روی داشبورد ثبت شد',
             fileBad: 'در فایل انتخاب‌شده پیامک معتبر سایرا (RAYKA:...) پیدا نشد'
@@ -705,7 +973,7 @@
             ok: 'Buoy SMS imported & applied ({n} message(s))',
             ackOk: 'Buoy confirmation (ACK) imported & applied',
             bad: 'No valid SAYRA SMS (RAYKA:...) found',
-            askRun: 'Run Shortcut "{name}" to read buoy SMS?\nConfirm permission on your iPhone in the next prompt.',
+            askRun: 'Run Shortcut "{name}" to read buoy SMS?',
             launching: 'Running Shortcut "{name}"…',
             fileOk: 'Imported {n} SMS message(s) from file',
             fileBad: 'No valid SAYRA SMS (RAYKA:...) found in the selected file'
@@ -714,7 +982,7 @@
             ok: 'تمت قراءة رسالة العوامة وتطبيقها ({n})',
             ackOk: 'تم استلام تأكيد العوامة (ACK) وتطبيقه',
             bad: 'لم يتم العثور على رسالة سايرا صالحة (RAYKA:...)',
-            askRun: 'تشغيل اختصار «{name}» لقراءة رسائل العوامة؟\nأكّد الإذن على آيفون في الخطوة التالية.',
+            askRun: 'تشغيل اختصار «{name}» لقراءة رسائل العوامات؟',
             launching: 'جارٍ تشغيل الاختصار «{name}»…',
             fileOk: 'تمت قراءة {n} رسالة من الملف وتطبيقها',
             fileBad: 'لا توجد رسالة سايرا صالحة في الملف المحدد'
@@ -722,19 +990,16 @@
     };
     function rtx(k) { return (READ_TX[lang()] || READ_TX.fa)[k]; }
 
-    // دکمهٔ داخل اپ: اول اجازه می‌پرسد، سپس شورت‌کات آیفون (SAYRA-Read) را اجرا می‌کند (بدون هیچ کپی‌کردنی)
     function readViaShortcut(skipAsk) {
         var name = getReadShortcutName();
         var go = function () {
             toast(rtx('launching').replace('{name}', name), 'ok');
-            var url = buildReadShortcutHref(name);
-            try { location.href = url; } catch (e) {}
+            try { location.href = buildReadShortcutHref(name); } catch (e) {}
         };
         if (skipAsk || typeof sxAsk !== 'function') { go(); return; }
         sxAsk(rtx('askRun').replace('{name}', name), go);
     }
 
-    // روش مکمل بدون کپی: خواندن مستقیم فایل SAYRA_SMS.txt از پوشهٔ فایل‌های گوشی با اجازهٔ کاربر
     function importFromFile() {
         var inp = document.createElement('input');
         inp.type = 'file';
@@ -758,15 +1023,15 @@
             fr.readAsText(file, 'utf-8');
         };
         document.body.appendChild(inp);
-        if (origAnchorClick) inp.click(); else inp.click();
+        inp.click();
     }
 
-    // دریافت پیامک آفلاین از Apple Shortcuts (پشتیبانی از هر دو حالت URL-Encoded و خامِ دارای % در HUM_INT=45%)
-    function extractUrlSmsParam() {
-        var raw = null;
+    function extractUrlSmsParams() {
+        var raw = null, from = '';
         try {
             var params = new URLSearchParams(location.search || '');
             raw = params.get('sms_in') || params.get('sms');
+            from = params.get('from') || params.get('sender') || '';
         } catch (e) {}
         if (!raw && location.search) {
             var m = location.search.match(/[?&](?:sms_in|sms)=([^&]+)/i);
@@ -779,6 +1044,7 @@
             try {
                 var hp = new URLSearchParams(location.hash.replace(/^#/, ''));
                 raw = hp.get('sms_in') || hp.get('sms');
+                if (!from) from = hp.get('from') || hp.get('sender') || '';
             } catch (e) {}
             if (!raw) {
                 var hm = location.hash.match(/(?:sms_in|sms)=([^&]+)/i);
@@ -788,17 +1054,17 @@
                 }
             }
         }
-        return raw;
+        return { raw: raw, from: from };
     }
 
     function checkIncomingUrlSms() {
         try {
-            var raw = extractUrlSmsParam();
-            if (!raw) return;
-            var r = importSms(raw, 'iOS Shortcut');
+            var q = extractUrlSmsParams();
+            if (!q.raw) return;
+            var r = importSms(q.raw, q.from || 'iOS Shortcut');
             try {
                 var p = new URLSearchParams(location.search || '');
-                p.delete('sms_in'); p.delete('sms');
+                p.delete('sms_in'); p.delete('sms'); p.delete('from'); p.delete('sender');
                 var qs = p.toString();
                 history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
             } catch (e) {}
@@ -822,12 +1088,18 @@
         importSms: importSms,
         readViaShortcut: readViaShortcut,
         importFromFile: importFromFile,
+        openShortcutInstaller: openShortcutInstaller,
+        getShortcutInstallUrl: getShortcutInstallUrl,
+        setShortcutInstallUrl: setShortcutInstallUrl,
         getReadShortcutName: getReadShortcutName,
         setReadShortcutName: setReadShortcutName,
         buildReadShortcutHref: buildReadShortcutHref,
         buildSmsHref: buildSmsHref,
+        openNativeSms: openNativeSms,
         showComposer: showSmsComposerSheet,
         hideComposer: hideSmsSheet,
+        snapshotFleet: snapshotLiveFleetToCache,
+        saveBuoySim: saveBuoySim,
         getInbox: function () { return jp(lg(INBOX), []); },
         getOutbox: function () { return jp(lg(OUTBOX), []); },
         getCommands: function () { return jp(lg(CMDS), []); },
@@ -878,7 +1150,23 @@
         fileGet: function (n) { return lg(P + n) || ''; },
         fileSet: function (n, v) { return ls(P + n, v); },
         fileDelete: function (n) { try { localStorage.removeItem(P + n); } catch (e) {} },
-        fleetSave: function (j) { var a = jp(j, null); if (a && a.length) { cache.buoys = a; saveCache(); } },
+        fleetSave: function (j) {
+            var a = jp(j, null);
+            if (a && a.length) {
+                var oldById = {};
+                cache.buoys.forEach(function (x) { if (x && x.id) oldById[x.id] = x; });
+                cache.buoys = a.map(function (row) {
+                    var o = oldById[row.id] || {};
+                    var sim = normDigits(row.sim_number || (row.meta && row.meta.buoySim) || o.sim_number || lg('rayka_sim_' + row.id) || '');
+                    if (sim) {
+                        row = Object.assign({}, row, { sim_number: sim, meta: Object.assign({}, row.meta || {}, { buoySim: sim }) });
+                        ls('rayka_sim_' + row.id, sim);
+                    }
+                    return row;
+                });
+                saveCache();
+            }
+        },
         fleetDirty: function () { return lg(DIRTY) || '[]'; },
         fleetClearDirty: function (id) {
             if (!id) { try { localStorage.removeItem(DIRTY); } catch (e) {} return; }
@@ -890,8 +1178,9 @@
             importSms(line, 'Buoy WiFi');
         },
         localApi: function (id, m, p, body) {
+            // اجرای سریع داخل میکروتسک تا روی iOS Safari دسترسی کلیک کاربر برای باز کردن اپ Messages حفظ شود
             var r = api(m, p, body);
-            setTimeout(function () { if (window.__raykaLocalResult) window.__raykaLocalResult(id, r[0], JSON.stringify(r[1])); }, 0);
+            Promise.resolve().then(function () { if (window.__raykaLocalResult) window.__raykaLocalResult(id, r[0], JSON.stringify(r[1])); });
         },
         espFetch: function (id, m, p, body, ct) {
             var done = function (s, t) { if (window.__raykaEspResult) window.__raykaEspResult(id, s, t); };
@@ -925,7 +1214,7 @@
                 setTimeout(function () { a.remove(); }, 500);
             } catch (e) {}
         },
-        appVersion: function () { return 'pwa-2.9'; },
+        appVersion: function () { return 'pwa-3.1'; },
         hostInfo: function () { return JSON.stringify({ enabled: false, running: false, port: 8080, hostToken: '', guestToken: '', addresses: [], unsupported: true }); },
         hostSet: function () {},
         hostNewTokens: function () {},
@@ -935,7 +1224,7 @@
                 serviceEnabled: false, onlineEnabled: false, offlineEnabled: true,
                 mainUrl: '', localUrl: '', keySet: false, keyMasked: '',
                 total: inb.length, synced: 0, queued: outb.length,
-                version: 'pwa-2.9', storage: 'browser', web: true, allowed: []
+                version: 'pwa-3.1', storage: 'browser', web: true, allowed: []
             });
         },
         relayInbox: function (lim) { return JSON.stringify(jp(lg(INBOX), []).slice(0, lim || 80)); },
@@ -961,14 +1250,17 @@ window.RAYKA_CFG = Object.assign({
     // مصرف هر ارسال پیامک بویه بر حسب mAh. مقدار دقیق بعداً جایگزین شود (فقط همین یک عدد).
     CONSUMPTION_PER_TX_MAH: 3.0,
     // وقتی کد Supabase برای رمز امنیتی / تأیید ایمیل آماده شد true شود؛ تا آن موقع فقط حالت آزمایشی محلی است.
-    SEC_BACKEND_READY: false,
+    SEC_BACKEND_READY: true,
     // مدت باز ماندن کادر کدرشده بعد از وارد کردن رمز (میلی‌ثانیه)
     SEC_UNLOCK_MS: 3 * 60 * 1000,
     // نشانی سایت آنلاین (برای QR اشتراک‌گذاری)
     SITE_URL: 'https://sayra-buoy.amirsh00.ir',
     // حدنصاب شارژ ایمن بویه در پایان ماموریت (٪) و ولتاژ اسمی باتری ۲ سلولی برای محاسبهٔ Wh
     SAFE_MIN_PCT: 20,
-    NOMINAL_V: 7.4
+    NOMINAL_V: 7.4,
+    // لینک اشتراک iCloud شورت‌کات آیفون (پس از یک‌بار ساخت شورت‌کات SAYRA-SMS روی آیفون و Share > Copy iCloud Link، لینک را اینجا قرار دهید تا برای همهٔ کاربران با یک لمس نصب شود)
+    IOS_SHORTCUT_URL: '',
+    IOS_SHORTCUT_NAME: 'SAYRA-SMS'
 }, window.RAYKA_CFG || {});
 ;
 
@@ -1104,6 +1396,7 @@ window.RAYKA_CFG = Object.assign({
         b.classList.toggle('sx-map-offline', m !== 'online');
         if (m !== 'esp') { window.__espLink = true; try { window.dispatchEvent(new Event('esp-link')); } catch (e) {} }
         refreshTag();
+        try { if (typeof renderFleetLists === 'function') renderFleetLists(); } catch (e) {}
         try { window.dispatchEvent(new Event('sx-conn-mode')); } catch (e) {}
     };
 
@@ -2119,6 +2412,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
   ].join('\n');
   document.head.appendChild(css);
 
+  window.__sxForceCtlSync = sync;
   function boot() {
     fastWait();
     var tries = 0, iv = setInterval(function () {
@@ -3209,6 +3503,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
                     T.commands = d.commands || [];
                     st.ownerId = d.owner_id || st.ownerId;
                     st.loadedAt = Date.now();
+                    try { window.dispatchEvent(new Event('rayka-local-refresh')); } catch (e) {}
                     return true;
                 } catch (e) { return false; } finally { st.busy = null; }
             })();
@@ -3333,7 +3628,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
             removeChannel: async function () { return 'ok'; },
             refresh: refresh,
             refreshCommands: refreshCommands,
-            start: function (ms) { if (st.timer) return; refresh(); st.timer = setInterval(refresh, ms || 3000); },
+            start: function (ms) { if (st.timer) return; refresh(); st.timer = setInterval(refresh, ms || 1500); },
             stop: function () { if (st.timer) { clearInterval(st.timer); st.timer = null; } },
             ownerId: function () { return st.ownerId; },
             _tables: T
@@ -3574,17 +3869,16 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
         espTimer = setInterval(function () {
             if (backend !== 'esp' || document.hidden) return;
             try { fetchLatestTelemetryForAllBuoys(); } catch (e) {}
-            if (++espN % 3 !== 0 || !window.SayraEspBackend) return;       // هر ~۷ ثانیه: اگر تنظیمات روی خود بویه عوض شد، لیست را تازه کن
+            if (!window.SayraEspBackend) return;
             window.SayraEspBackend.esp.state(true).then(async function (st) {
                 var sig = JSON.stringify(st && st.set);
                 if (espSig !== null && sig !== espSig) {
-                    var sel = appState.buoyId;
-                    try { await loadFleetFromServer(); appState.buoyId = sel; } catch (e) {}
+                    try { if (typeof syncBuoyStatesFromBackend === 'function') await syncBuoyStatesFromBackend(); } catch (e) {}
                     try { window.dispatchEvent(new Event('esp-settings')); } catch (e) {}
                 }
                 espSig = sig;
             }).catch(function () {});
-        }, 2400);
+        }, 1500);
     }
     function useBackend(which) {
         if (which === 'local' || which === 'esp') {
@@ -3594,7 +3888,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
                 if (localSb) localSb.stop();
                 sb = window.SayraEspBackend.client; supabaseReady = true; backend = 'esp'; startEspPoll();
             } else {
-                sb = ensureLocalSb(); supabaseReady = true; localSb.start(3000); backend = 'local';
+                sb = ensureLocalSb(); supabaseReady = true; localSb.start(1500); backend = 'local';
             }
         } else {
             stopEspPoll();
@@ -3627,35 +3921,35 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
         window.startTelemetryPipeline = function () { try { syncBackend(); } catch (e) {} return _stp.apply(this, arguments); };
     }
     // «حالت آفلاین» صفحه: به‌جای آدرس سرور محلی، از داده‌های همین گوشی (پیامک‌های دریافتی) می‌خواند
+    function syncLocalBuoysToUi() {
+        if (!localSb || !localSb._tables) return;
+        var rows = localSb._tables.buoys || [];
+        if (typeof window.applyBuoyRowState === 'function') {
+            rows.forEach(function (row) { try { window.applyBuoyRowState(row); } catch (e) {} });
+        }
+    }
+    window.addEventListener('rayka-local-refresh', function () {
+        if (backend !== 'local') return;
+        syncLocalBuoysToUi();
+        try { fetchLatestTelemetryForAllBuoys(); } catch (e) {}
+        try { if (typeof fetchAlerts === 'function') fetchAlerts(); } catch (e) {}
+    });
     window.pollLocalNetworkTelemetry = async function () {
-        if (backend === 'esp') { try { await fetchLatestTelemetryForAllBuoys(); } catch (e) {} return; }
+        if (backend === 'esp') {
+            try { if (typeof syncBuoyStatesFromBackend === 'function') await syncBuoyStatesFromBackend(); } catch (e) {}
+            try { await fetchLatestTelemetryForAllBuoys(); } catch (e) {}
+            return;
+        }
         if (!localSb) return;
         await localSb.refresh();
+        syncLocalBuoysToUi();
         try { await fetchLatestTelemetryForAllBuoys(); } catch (e) {}
     };
     // پیامک جدید رسید (از اپ): فوراً تازه کن، بدون منتظر ماندن برای زمان‌سنج
     window.__raykaOnSms = function () {
         if (backend !== 'local' || !localSb) return;
         localSb.refresh().then(function () {
-            try {
-                // همگام‌سازی فوری وضعیت کلیدها و تنظیمات بویه (تغییرات پیامکی خودمان یا کاربران دیگر)
-                var rows = (localSb._tables && localSb._tables.buoys) || [];
-                rows.forEach(function (row) {
-                    var b = (typeof buoysFleet !== 'undefined' ? buoysFleet : []).find(function (x) { return x.id === row.id; });
-                    if (!b || !row.meta) return;
-                    b.meta = Object.assign({}, b.meta || {}, row.meta);
-                    if (typeof b.meta.rs485 === 'boolean') b.rs485 = b.meta.rs485;
-                    if (typeof b.meta.display === 'boolean') b.display = b.meta.display;
-                    if (typeof b.meta.wifi === 'boolean') b.wifi = b.meta.wifi;
-                    if (b.meta.fan) { window.__fanOpt = window.__fanOpt || {}; window.__fanOpt[b.id] = b.meta.fan; }
-                    if (b.id === appState.buoyId) {
-                        if (typeof applyBuoyConfigToApp === 'function') applyBuoyConfigToApp(b);
-                        if (typeof syncSwitchesFromBuoy === 'function') syncSwitchesFromBuoy(b);
-                        if (typeof b.meta.wifi === 'boolean') { var wt = $('wifiToggle'); if (wt) wt.checked = b.meta.wifi; }
-                    }
-                });
-                window.dispatchEvent(new Event('esp-settings'));
-            } catch (e) {}
+            syncLocalBuoysToUi();
             try { fetchLatestTelemetryForAllBuoys(); } catch (e) {}
             try { if (typeof fetchAlerts === 'function') fetchAlerts(); } catch (e) {}
         });
@@ -3725,10 +4019,14 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
     }
     async function goOffline(auto, kind) {
         autoOffline = !!auto; offlineNoNet = !netOk;
+        // قبل از رفتن به آفلاین، بویه‌های ثبت‌شدهٔ فعلی را فوراً در حافظهٔ محلی ذخیره کن تا هرگز پاک نشوند
+        try { if (window.__raykaWebSms && window.__raykaWebSms.snapshotFleet) window.__raykaWebSms.snapshotFleet(); } catch (e) {}
         appState.connectionMode = 'offline'; pendingState.connectionMode = 'offline';
         try { applyConnectionModeState('offline'); } catch (e) {}
         useBackend(kind === 'esp' ? 'esp' : 'local');
+        try { if (backend === 'local' && localSb) await localSb.refresh(); } catch (e) {}
         try { await loadFleetFromServer(); } catch (e) {}
+        try { await restoreLastInfo(); } catch (e) {}
         try { startTelemetryPipeline(); } catch (e) {}
         toast(tt('offlineBanner'), 'ok');
     }
@@ -3806,7 +4104,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
         appState.connectionMode = 'online'; pendingState.connectionMode = 'online';
         var owner = ls.ownerId() || ('local-' + LOCAL.role);
         currentUser = { role: LOCAL.role, uid: owner, username: LOCAL.role === 'host' ? 'میزبان محلی' : 'مهمان محلی', email: '', mobile: '', referralCode: '', hostUid: owner, local: true };
-        ls.start(3000);
+        ls.start(1500);
         window.logout = async function () { location.reload(); };
         await enterApp();
         try { startTelemetryPipeline(); } catch (e) {}
@@ -3970,27 +4268,28 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
     }
     var PWASMS = {
         fa: {
-            menu: 'پیامک آفلاین (SMS)',
-            title: 'پیامک آفلاین بویه (شورت‌کات آیفون)',
-            tab1: 'خواندن پیامک و شورت‌کات',
+            menu: 'ارسال و شورت‌کات SMS آیفون',
+            title: 'پیامک و شورت‌کات آیفون (PWA)',
+            tab1: 'شورت‌کات و اتصال پیامک',
             tab2: 'تاریخچهٔ پیامک‌ها',
-            readT: 'خواندن پیامک بویه (بدون کپی)',
-            readD: 'آیفون به صفحات وب اجازهٔ دسترسی مستقیم به صندوق پیامک نمی‌دهد؛ بنابراین با یک بار تنظیم شورت‌کات آیفون، بدون هیچ کپی‌کردنی پیامک‌های بویه با تایید خودتان مستقیم وارد داشبورد و نقشه می‌شوند.',
-            readBtn: 'خواندن پیامک بویه (اجرای شورت‌کات)',
-            fileBtn: 'خواندن مستقیم از فایل SAYRA_SMS.txt',
-            scNameLbl: 'نام شورت‌کات خواندن در آیفون:',
+            scAutoT: 'ساخت / نصب خودکار شورت‌کات در آیفون',
+            scAutoD: 'با یک شورت‌کات، آیفون پیامک همهٔ بویه‌ها (۱ تا ۱۰۰+ بویه با سیم‌کارت‌های مختلف) را هم در حالت آفلاین و هم آنلاین تشخیص می‌دهد و مستقیم وارد داشبورد می‌کند.',
+            installBtn: 'باز کردن Shortcuts و نصب / ساخت شورت‌کات',
+            readBtn: 'خواندن پیامک بویه‌ها (اجرای شورت‌کات)',
+            fileBtn: 'خواندن مستقیم فایل SAYRA_SMS.txt',
+            icloudLbl: 'لینک iCloud شورت‌کات آماده (اختیاری — برای نصب تک‌لمسی خودکار):',
+            icloudPh: 'https://www.icloud.com/shortcuts/...',
+            icloudSaved: 'لینک iCloud شورت‌کات ذخیره شد؛ از این به بعد با یک لمس مستقیم نصب می‌شود.',
+            icloudBad: 'لینک معتبر نیست (باید با https://www.icloud.com/shortcuts/ شروع شود)',
+            scNameLbl: 'نام شورت‌کات در آیفون:',
             scSaved: 'نام شورت‌کات ذخیره شد',
-            m1T: 'روش ۱ — خودکار روی هر پیامک بویه (ساده‌ترین، فقط یک اتوماسیون)',
-            m1S1: 'در آیفون اپ Shortcuts را باز کنید ← بخش Automation ← علامت + ← Message.',
-            m1S2: 'بخش Message Contains را روی RAYKA: بگذارید (یا Sender را شمارهٔ سیم‌کارت بویه) و Run After Confirmation یا Run Immediately را بزنید.',
-            m1S3: 'اکشن URL Encode (ورودی: Shortcut Input) و سپس اکشن Open URLs را با آدرس زیر + متغیر URL Encoded Text بگذارید:',
-            m1Note: 'از این پس هر پیامک بویه حتی بدون اینترنت با تایید شما مستقیم داخل داشبورد باز و ثبت می‌شود.',
-            m2T: 'روش ۲ — خواندن با دکمهٔ داخل برنامه (ذخیرهٔ پس‌زمینه + شورت‌کات)',
-            m2S1: 'در Automation بالا به‌جای Open URLs، اکشن Append to Text File را بگذارید تا پیامک بویه حتی در حالت قفل بودن صفحه بی‌صدا در فایل SAYRA_SMS.txt ذخیره شود.',
-            m2S2: 'در تب Shortcuts یک شورت‌کات جدید با نام دقیق SAYRA-Read بسازید و ۳ اکشن زیر را بگذارید: ۱) Get File (فایل SAYRA_SMS.txt) ← ۲) URL Encode ← ۳) Open URLs با آدرس زیر + URL Encoded Text.',
-            m2S3: 'حالا هر وقت دکمهٔ آبی «خواندن پیامک بویه» را داخل برنامه بزنید، پس از تایید شما کل پیامک‌های بویه یکجا خوانده و روی داشبورد اعمال می‌شوند.',
-            scCopy: 'کپی آدرس برای ساخت شورت‌کات',
-            scCopied: 'آدرس شورت‌کات کپی شد',
+            m1T: 'راه‌اندازی یک‌باره برای ۱ تا ۱۰۰+ بویه (آنلاین و آفلاین)',
+            m1S1: 'در اپ Shortcuts آیفون ← تب Automation ← علامت + ← Message.',
+            m1S2: 'به‌جای شمارهٔ یک بویه، بخش Message Contains را دقیقاً روی RAYKA: بگذارید تا پیامک هر ۱۰۰ بویه با هر سیم‌کارتی خودکار گرفته شود؛ سپس Run Immediately را بزنید.',
+            m1S3: 'اکشن‌های زیر را بگذارید: ۱) Append to Text File (فایل SAYRA_SMS.txt) ← ۲) URL Encode (Shortcut Input) ← ۳) Text با آدرس زیر + URL Encoded Text ← ۴) Open URLs:',
+            m1Note: 'پس از این تنظیم یک‌باره، هر پیامک از هر بویه (تله‌متری یا تغییر کلید توسط کاربر دیگر) بلافاصله روی همان بویه در داشبورد اعمال می‌شود.',
+            scCopy: 'کپی آدرس گیرندهٔ سایرا',
+            scCopied: 'آدرس کپی شد',
             resend: 'باز کردن در Messages',
             acked: 'تأیید شد',
             waitAck: 'منتظر ACK',
@@ -3999,27 +4298,28 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
             cleared: 'تاریخچه پاک شد'
         },
         en: {
-            menu: 'Offline SMS',
-            title: 'Buoy Offline SMS (iPhone Shortcut)',
-            tab1: 'Read SMS & Shortcut',
+            menu: 'iPhone SMS & Shortcut',
+            title: 'iPhone SMS & Shortcut (PWA)',
+            tab1: 'Shortcut & SMS Link',
             tab2: 'SMS History',
-            readT: 'Read buoy SMS (no copy/paste)',
-            readD: 'iOS does not grant web apps direct SMS inbox permission. With a one-time Apple Shortcut setup, buoy messages load straight into the offline dashboard with your confirmation — zero copying.',
+            scAutoT: 'Install / Create iPhone Shortcut',
+            scAutoD: 'One universal Shortcut handles SMS from 1 to 100+ buoys (each with its own SIM) in both Offline and Online modes and routes each message to the right buoy.',
+            installBtn: 'Open Shortcuts & Install / Create',
             readBtn: 'Read buoy SMS (Run Shortcut)',
-            fileBtn: 'Read directly from SAYRA_SMS.txt file',
-            scNameLbl: 'iPhone Reader Shortcut name:',
+            fileBtn: 'Read SAYRA_SMS.txt file directly',
+            icloudLbl: 'iCloud Shortcut link (optional — enables 1-tap automatic install):',
+            icloudPh: 'https://www.icloud.com/shortcuts/...',
+            icloudSaved: 'iCloud Shortcut link saved — 1-tap install is now active.',
+            icloudBad: 'Invalid link (must start with https://www.icloud.com/shortcuts/)',
+            scNameLbl: 'Shortcut name on iPhone:',
             scSaved: 'Shortcut name saved',
-            m1T: 'Method 1 — Automatic on incoming buoy SMS (1 Automation)',
+            m1T: 'One-time setup for 1 to 100+ buoys (Offline & Online)',
             m1S1: 'Open Apple Shortcuts -> Automation -> + -> Message.',
-            m1S2: 'Set Message Contains to RAYKA: (or Sender = buoy SIM) and pick Run After Confirmation or Run Immediately.',
-            m1S3: 'Add URL Encode (Shortcut Input), then Open URLs with the address below + URL Encoded Text:',
-            m1Note: 'Every buoy SMS opens straight into the offline PWA with zero copying.',
-            m2T: 'Method 2 — On-demand via the in-app button (Background Save + Shortcut)',
-            m2S1: 'In the Automation above, use Append to Text File to save Shortcut Input silently into SAYRA_SMS.txt (works even when locked).',
-            m2S2: 'Create a Shortcut named SAYRA-Read with 3 actions: 1) Get File (SAYRA_SMS.txt) -> 2) URL Encode -> 3) Open URLs with the address below + URL Encoded Text.',
-            m2S3: 'Tap the "Read buoy SMS" button inside this app anytime to ask confirmation and load all buoy messages automatically.',
-            scCopy: 'Copy URL prefix for Shortcut setup',
-            scCopied: 'Shortcut URL copied',
+            m1S2: 'Instead of a single phone number, set Message Contains to RAYKA: so all 100+ buoys with any SIM are captured automatically, then pick Run Immediately.',
+            m1S3: 'Add: 1) Append to Text File (SAYRA_SMS.txt) -> 2) URL Encode (Shortcut Input) -> 3) Text with the URL below + URL Encoded Text -> 4) Open URLs:',
+            m1Note: 'Every incoming buoy SMS (telemetry or switch change by another user) immediately updates that exact buoy on your dashboard.',
+            scCopy: 'Copy SAYRA receiver URL',
+            scCopied: 'URL copied',
             resend: 'Open in Messages',
             acked: 'Confirmed',
             waitAck: 'Waiting ACK',
@@ -4028,27 +4328,28 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
             cleared: 'History cleared'
         },
         ar: {
-            menu: 'رسائل SMS دون اتصال',
-            title: 'رسائل العوامة دون اتصال (اختصار آيفون)',
-            tab1: 'قراءة الرسائل والاختصار',
+            menu: 'رسائل واختصار آيفون (SMS)',
+            title: 'رسائل واختصار آيفون (PWA)',
+            tab1: 'الاختصار وربط الرسائل',
             tab2: 'سجل الرسائل',
-            readT: 'قراءة رسائل العوامة (بدون نسخ)',
-            readD: 'لا يسمح نظام iOS للتطبيقات بقراءة صندوق الرسائل مباشرة؛ لذا بإعداد اختصار Apple Shortcuts مرة واحدة تُقرأ رسائل العوامة بموافقتك مباشرة داخل اللوحة بدون أي نسخ.',
-            readBtn: 'قراءة رسائل العوامة (تشغيل الاختصار)',
-            fileBtn: 'قراءة مباشرة من ملف SAYRA_SMS.txt',
-            scNameLbl: 'اسم اختصار القراءة في آيفون:',
+            scAutoT: 'إنشاء / تثبيت اختصار آيفون',
+            scAutoD: 'اختصار واحد يدعم من ١ إلى ١٠٠+ عوامة بشرائح مختلفة في الوضعين المتصل وغير المتصل ويحدّث كل عوامة تلقائياً.',
+            installBtn: 'فتح Shortcuts وتثبيت / إنشاء الاختصار',
+            readBtn: 'قراءة رسائل العوامات (تشغيل الاختصار)',
+            fileBtn: 'قراءة ملف SAYRA_SMS.txt مباشرة',
+            icloudLbl: 'رابط iCloud للاختصار الجاهز (اختياري — للتثبيت بلمسة واحدة):',
+            icloudPh: 'https://www.icloud.com/shortcuts/...',
+            icloudSaved: 'تم حفظ رابط iCloud للاختصار.',
+            icloudBad: 'الرابط غير صالح (يجب أن يبدأ بـ https://www.icloud.com/shortcuts/)',
+            scNameLbl: 'اسم الاختصار في آيفون:',
             scSaved: 'تم حفظ اسم الاختصار',
-            m1T: 'الطريقة ١ — تلقائياً عند وصول رسالة العوامة (الأبسط)',
-            m1S1: 'افتح Shortcuts ← Automation ← علامة + ← Message.',
-            m1S2: 'ضع Message Contains على RAYKA: (أو المرسل برقم العوامة) واختر Run After Confirmation أو Run Immediately.',
-            m1S3: 'أضف URL Encode ثم Open URLs بالرابط التالي + URL Encoded Text:',
-            m1Note: 'تُفتح كل رسالة من العوامة مباشرة في التطبيق حتى دون إنترنت.',
-            m2T: 'الطريقة ٢ — عبر الزر داخل التطبيق (حفظ صامت + اختصار)',
-            m2S1: 'في الأتمتة أعلاه استخدم Append to Text File لحفظ الرسالة تلقائياً في ملف SAYRA_SMS.txt.',
-            m2S2: 'أنشئ اختصاراً باسم SAYRA-Read بـ ٣ خطوات: Get File (SAYRA_SMS.txt) ← URL Encode ← Open URLs بالرابط أدناه + URL Encoded Text.',
-            m2S3: 'اضغط زر «قراءة رسائل العوامة» داخل التطبيق في أي وقت لقراءة جميع الرسائل فوراً.',
-            scCopy: 'نسخ الرابط لإعداد الاختصار',
-            scCopied: 'تم نسخ الرابط',
+            m1T: 'إعداد لمرة واحدة لـ ١ إلى ١٠٠+ عوامة (متصل وغير متصل)',
+            m1S1: 'افتح Shortcuts ← Automation ← + ← Message.',
+            m1S2: 'ضع Message Contains على RAYKA: ليشمل كل العوامات بأي شريحة، واختر Run Immediately.',
+            m1S3: 'أضف: ١) Append to Text File (SAYRA_SMS.txt) ← ٢) URL Encode ← ٣) Text بالرابط أدناه + URL Encoded Text ← ٤) Open URLs:',
+            m1Note: 'تُحدَّث كل عوامة فوراً عند وصول أي رسالة تله‌متري أو تأكيد تغيير مفتاح.',
+            scCopy: 'نسخ رابط سايرا',
+            scCopied: 'تم النسخ',
             resend: 'فتح في الرسائل',
             acked: 'تم التأكيد',
             waitAck: 'بانتظار ACK',
@@ -4062,24 +4363,33 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
     function pwaRelayHtml(inbox, outbox) {
         var ws = window.__raykaWebSms;
         var cmds = ws ? ws.getCommands() : [];
-        var scName = ws ? ws.getReadShortcutName() : 'SAYRA-Read';
+        var scName = ws ? ws.getReadShortcutName() : 'SAYRA-SMS';
+        var icloudUrl = ws ? ws.getShortcutInstallUrl() : '';
         var cmdBySeq = {};
         cmds.forEach(function (c) { if (c && c.seq) cmdBySeq[c.seq] = c; });
         var baseUrl = (location.origin && location.origin !== 'null' ? location.origin + location.pathname : 'https://sayra-buoy.amirsh00.ir/') + '?sms_in=';
         var blockT = function (icon, txt) { return '<div class="sx-set-title"><span class="sx-set-ico"><i class="fa-solid ' + icon + ' text-info"></i></span><span>' + esc(txt) + '</span></div>'; };
 
         var tab1 =
-            '<div class="sx-set-block">' + blockT('fa-bolt', pwt('readT')) +
-              '<p class="small text-muted mb-3" style="line-height:1.7">' + esc(pwt('readD')) + '</p>' +
-              '<button type="button" class="btn btn-primary w-100 mb-2" data-act="web-sc-read"><i class="fa-solid fa-bolt me-2"></i>' + esc(pwt('readBtn')) + '</button>' +
-              '<button type="button" class="btn btn-outline-info btn-sm w-100 mb-3" data-act="web-file-read"><i class="fa-solid fa-file-lines me-2"></i>' + esc(pwt('fileBtn')) + '</button>' +
+            '<div class="sx-set-block">' + blockT('fa-wand-magic-sparkles', pwt('scAutoT')) +
+              '<p class="small text-muted mb-3" style="line-height:1.7">' + esc(pwt('scAutoD')) + '</p>' +
+              '<button type="button" class="btn btn-primary w-100 mb-2" data-act="web-sc-install"><i class="fa-solid fa-bolt me-2"></i>' + esc(pwt('installBtn')) + '</button>' +
+              '<div class="d-grid gap-2 mb-3" style="grid-template-columns:1fr 1fr">' +
+                '<button type="button" class="btn btn-outline-info btn-sm" data-act="web-sc-read"><i class="fa-solid fa-play me-1"></i>' + esc(pwt('readBtn')) + '</button>' +
+                '<button type="button" class="btn btn-outline-success btn-sm" data-act="web-file-read"><i class="fa-solid fa-file-lines me-1"></i>' + esc(pwt('fileBtn')) + '</button>' +
+              '</div>' +
+              '<label class="form-label small text-muted mb-1" for="rs-sc-icloud">' + esc(pwt('icloudLbl')) + '</label>' +
+              '<div class="input-group input-group-sm mb-2">' +
+                '<input class="form-control" dir="ltr" id="rs-sc-icloud" type="url" placeholder="' + esc(pwt('icloudPh')) + '" value="' + esc(icloudUrl) + '"/>' +
+                '<button class="btn btn-outline-secondary" type="button" data-act="web-icloud-save">' + esc(tt('rsSave')) + '</button>' +
+              '</div>' +
               '<label class="form-label small text-muted mb-1" for="rs-sc-name">' + esc(pwt('scNameLbl')) + '</label>' +
               '<div class="input-group input-group-sm">' +
                 '<input class="form-control" dir="ltr" id="rs-sc-name" type="text" value="' + esc(scName) + '"/>' +
                 '<button class="btn btn-outline-secondary" type="button" data-act="web-sc-save">' + esc(tt('rsSave')) + '</button>' +
               '</div>' +
             '</div>' +
-            '<div class="sx-set-block">' + blockT('fa-wand-magic-sparkles', pwt('m1T')) +
+            '<div class="sx-set-block">' + blockT('fa-tower-broadcast', pwt('m1T')) +
               '<ol class="small mb-2" style="padding-inline-start:18px;line-height:1.75">' +
                 '<li>' + esc(pwt('m1S1')) + '</li>' +
                 '<li>' + esc(pwt('m1S2')) + '</li>' +
@@ -4088,13 +4398,6 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
               '<div class="small p-2 rounded mb-2" dir="ltr" style="background:rgba(148,163,184,.14);word-break:break-all;font-family:monospace">' + esc(baseUrl) + '</div>' +
               '<button type="button" class="btn btn-outline-info btn-sm mb-2" data-act="web-copy-sc" data-u="' + esc(baseUrl) + '"><i class="fa-regular fa-copy me-1"></i>' + esc(pwt('scCopy')) + '</button>' +
               '<p class="small text-muted mb-0" style="line-height:1.6">' + esc(pwt('m1Note')) + '</p>' +
-            '</div>' +
-            '<div class="sx-set-block">' + blockT('fa-mobile-screen-button', pwt('m2T')) +
-              '<ol class="small mb-0" style="padding-inline-start:18px;line-height:1.75">' +
-                '<li>' + esc(pwt('m2S1')) + '</li>' +
-                '<li>' + esc(pwt('m2S2')) + '</li>' +
-                '<li>' + esc(pwt('m2S3')) + '</li>' +
-              '</ol>' +
             '</div>';
 
         var outHtml = outbox.length ? outbox.map(function (m) {
@@ -4157,7 +4460,16 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
         var b = ev.target.closest('[data-act]'); if (!b || !N) return;
         var act = b.getAttribute('data-act');
         try {
-            if (act === 'web-sc-read') { if (window.__raykaWebSms) window.__raykaWebSms.readViaShortcut(); return; }
+            if (act === 'web-sc-install') { if (window.__raykaWebSms) window.__raykaWebSms.openShortcutInstaller(); return; }
+            else if (act === 'web-icloud-save') {
+                var inpI = $('rs-sc-icloud');
+                if (window.__raykaWebSms && inpI) {
+                    var resI = window.__raykaWebSms.setShortcutInstallUrl(inpI.value);
+                    if (resI === null) toast(pwt('icloudBad'), 'err'); else toast(pwt('icloudSaved'), 'ok');
+                }
+                return;
+            }
+            else if (act === 'web-sc-read') { if (window.__raykaWebSms) window.__raykaWebSms.readViaShortcut(); return; }
             else if (act === 'web-file-read') { if (window.__raykaWebSms) window.__raykaWebSms.importFromFile(); return; }
             else if (act === 'web-sc-save') {
                 var inpS = $('rs-sc-name');
@@ -4434,7 +4746,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
               '<div class="an far"><i class="fa-solid fa-tower-cell tw"></i><span class="ln"></span><i class="fa-solid fa-envelope ev"></i><i class="fa-solid fa-mobile-screen-button ph"></i></div>' +
               '<b>' + esc(tx('far')) + '</b><small>' + esc(tx('farS')) + '</small></button></div>';
         if (st.reach === null && st.view === 'pick') h += '<div class="st"><span class="spin"></span>' + esc(tx('checking')) + '</div>';
-        else if (st.view === 'pick') h += '<div class="st">' + esc(st.reach ? tx('nearOk') : tx('farHint')) + '</div>';
+        else if (st.view === 'pick' && !window.__RAYKA_WEB) h += '<div class="st">' + esc(st.reach ? tx('nearOk') : tx('farHint')) + '</div>';
         if (st.view === 'wifi') {
             var isW = !!window.__RAYKA_WEB;
             h += '<div class="st"><b>' + esc(tx('wifiT')) + '</b><br>' + esc(tx(isW ? 'webWifiH' : 'wifiH')) + '<br>' + esc(tx('ssid')) + ': <code>' + esc(CFG.ssid) + '</code>' +
@@ -4445,7 +4757,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
                       (CFG.pass ? '<button type="button" class="bt" data-a="copypass">' + esc(tx('copyPass')) + '</button>' : '')
                     : '<button type="button" class="bt" data-a="wifiset">' + esc(tx('openWifi')) + '</button>') +
                  '<button type="button" class="bt gh" data-a="recheck">' + esc(tx('recheck')) + '</button></div>' +
-                 '<div style="margin-top:6px;opacity:.8"><span class="spin"></span>' + esc(tx('waiting')) + '</div></div>';
+                 (isW ? '' : '<div style="margin-top:6px;opacity:.8"><span class="spin"></span>' + esc(tx('waiting')) + '</div>') + '</div>';
         }
         if (st.view === 'cred') {
             var c = savedCred() || { u: 'SAYRA', p: CFG.pass || '' };
@@ -4466,7 +4778,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
         sheet.classList.add('show'); requestAnimationFrame(function () { requestAnimationFrame(function () { sheet.classList.add('open'); }); });
         if (o.pick === 'far') { st.view = 'far'; render(); return; }
         if (o.pick === 'near') { setTimeout(chooseEsp, 350); return; }
-        if (st.view === 'pick') espPing().then(function (ok) { st.reach = ok; if (sheet.classList.contains('open') && st.view === 'pick') render(); });
+        if (st.view === 'pick') { if (window.__RAYKA_WEB) { st.reach = false; render(); } else { espPing().then(function (ok) { st.reach = ok; if (sheet.classList.contains('open') && st.view === 'pick') render(); }); } }
     }
     window.__raykaOpenModeSheet = openSheet;
 
@@ -4499,7 +4811,14 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
     async function chooseEsp() {
         if (st.busy) return; st.busy = true;
         try {
-            st.msg = ''; st.err = false; st.view = 'pick'; st.reach = null; render();
+            st.msg = ''; st.err = false;
+            if (window.__RAYKA_WEB && location.protocol === 'https:') {
+                // مرورگر آیفون/PWA روی HTTPS اجازهٔ fetch مستقیم به http://192.168.4.1 را نمی‌دهد؛
+                // مستقیم صفحهٔ اتصال وای‌فای و دکمهٔ باز کردن داشبورد بویه را نشان بده
+                st.view = 'wifi'; st.reach = false; render();
+                return;
+            }
+            st.view = 'pick'; st.reach = null; render();
             var ok = await espPing();
             if (!ok) {
                 st.view = 'wifi'; st.reach = false; render();
@@ -4799,40 +5118,212 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
         return api;
     }
 
-    // ====================================================================== ۴) SecurityService (آمادهٔ اتصال به Supabase)
-    //  همهٔ توابع Promise برمی‌گردانند تا بعداً بدنه‌شان با فراخوانی سرور عوض شود؛ امضاها ثابت می‌مانند.
+    // ====================================================================== ۴) SecurityService (یکپارچه در سطح اکانت: آنلاین Supabase + کش آفلاین)
+    //  رمز امنیتی مخصوص «اکانت میزبان» است (نه هر بویه). روی سرور (جدول hosts) ذخیره می‌شود و در اولین ورود روی هر گوشی
+    //  در حافظهٔ آفلاین (localStorage + seclock.json) کش می‌شود تا در تمام گوشی‌ها چه آنلاین و چه آفلاین دقیقاً یکی باشد.
     function rnd(n) { var a = new Uint8Array(n); try { crypto.getRandomValues(a); } catch (e) { for (var i = 0; i < n; i++) a[i] = Math.floor(Math.random() * 256); } return Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+    // پیاده‌سازی دقیق SHA-256 خالص در جاوااسکریپت: روی HTTPS، HTTP هات‌اسپات (192.168.43.1) و آیفون خروجی ۱۰۰٪ یکسان می‌دهد
+    function sha256Hex(str) {
+        var bytes = [];
+        for (var i = 0; i < str.length; i++) {
+            var cp = str.charCodeAt(i);
+            if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+                cp = ((cp - 0xd800) << 10) + (str.charCodeAt(++i) - 0xdc00) + 0x10000;
+            }
+            if (cp < 0x80) bytes.push(cp);
+            else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+            else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+            else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        }
+        var bitLen = bytes.length * 8;
+        bytes.push(0x80);
+        while ((bytes.length % 64) !== 56) bytes.push(0);
+        var hi = Math.floor(bitLen / 4294967296), lo = bitLen >>> 0;
+        bytes.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255, (lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+        var K = [
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+        ];
+        var H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+        var w = new Array(64);
+        for (var o = 0; o < bytes.length; o += 64) {
+            for (var j = 0; j < 16; j++) w[j] = ((bytes[o+j*4]<<24)|(bytes[o+j*4+1]<<16)|(bytes[o+j*4+2]<<8)|bytes[o+j*4+3]) >>> 0;
+            for (j = 16; j < 64; j++) {
+                var x1 = w[j-15], x2 = w[j-2];
+                var s0 = ((x1>>>7)|(x1<<25)) ^ ((x1>>>18)|(x1<<14)) ^ (x1>>>3);
+                var s1 = ((x2>>>17)|(x2<<15)) ^ ((x2>>>19)|(x2<<13)) ^ (x2>>>10);
+                w[j] = (w[j-16] + s0 + w[j-7] + s1) >>> 0;
+            }
+            var a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+            for (j = 0; j < 64; j++) {
+                var S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+                var ch = (e & f) ^ ((~e) & g);
+                var t1 = (h + S1 + ch + K[j] + w[j]) >>> 0;
+                var S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+                var maj = (a & b) ^ (a & c) ^ (b & c);
+                var t2 = (S0 + maj) >>> 0;
+                h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+            }
+            H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0;
+            H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;
+        }
+        return H.map(function (v) { return ('00000000' + v.toString(16)).slice(-8); }).join('');
+    }
     function hash(salt, pw) {
-        var s = salt + '|' + pw;
+        return Promise.resolve(sha256Hex(String(salt || '') + '|' + String(pw || '')));
+    }
+    function secUid() {
+        try { return (typeof currentUser !== 'undefined' && currentUser && currentUser.uid) ? String(currentUser.uid) : ''; } catch (e) { return ''; }
+    }
+    function isOnlineRealSb() {
         try {
-            if (window.crypto && crypto.subtle) {
-                return crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)).then(function (b) { return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); });
+            if (typeof sb === 'undefined' || !sb || typeof sb.rpc !== 'function') return false;
+            if (window.__connMode && window.__connMode !== 'online') return false;
+            if (window.__RAYKA_LOCAL) return false;
+            if (navigator.onLine === false) return false;
+            return true;
+        } catch (e) { return false; }
+    }
+    function readLocalSec() {
+        var uid = secUid(), rec = null;
+        // ۱) فایل ماندگار بومی/وب (seclock.json)
+        try {
+            if (N && typeof N.fileGet === 'function') {
+                var rawF = N.fileGet('seclock.json');
+                if (rawF) {
+                    var jf = JSON.parse(rawF);
+                    if (jf && jf.hash && (!uid || !jf.uid || jf.uid === uid || /^local-/.test(uid))) rec = jf;
+                }
             }
         } catch (e) {}
-        var h = 2166136261; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-        return Promise.resolve('f' + (h >>> 0).toString(16));
+        // ۲) کلید مختص اکانت در localStorage
+        if (!rec && uid) {
+            try { var j1 = JSON.parse(ls('sx_sec_acct_' + uid) || 'null'); if (j1 && j1.hash) rec = j1; } catch (e) {}
+        }
+        // ۳) آخرین کش عمومی (برای ورود آفلاین یا هات‌اسپات محلی با شناسه local-host)
+        if (!rec) {
+            try { var j2 = JSON.parse(ls('sx_sec_last') || 'null'); if (j2 && j2.hash && (!uid || !j2.uid || j2.uid === uid || /^local-/.test(uid))) rec = j2; } catch (e) {}
+        }
+        // ۴) سازگاری با کلیدهای قدیمی (قبل از یکپارچه‌سازی)
+        if (!rec) {
+            var oldH = ls('sx_sec_h'), oldS = ls('sx_sec_s');
+            if (oldH && oldS) rec = { uid: uid, salt: oldS, hash: oldH, synced: false };
+        }
+        return rec;
     }
+    function writeLocalSec(salt, h, synced, updatedAt) {
+        var uid = secUid();
+        var rec = { uid: uid || (readLocalSec() && readLocalSec().uid) || '', salt: salt, hash: h, synced: !!synced, updatedAt: updatedAt || new Date().toISOString() };
+        var s = JSON.stringify(rec);
+        ls('sx_sec_s', salt); ls('sx_sec_h', h); ls('sx_sec_last', s);
+        if (rec.uid) ls('sx_sec_acct_' + rec.uid, s);
+        try { if (N && typeof N.fileSet === 'function') N.fileSet('seclock.json', s); } catch (e) {}
+        return rec;
+    }
+
+    var secServerChecked = false, secSyncBusy = null, secSyncedForUid = '';
     var SS = window.SecurityService = {
-        READY: !!RC.SEC_BACKEND_READY,
-        has: function () { return !!ls('sx_sec_h'); },
+        READY: RC.SEC_BACKEND_READY !== false,
+        serverChecked: function () { return secServerChecked; },
+        has: function () { var r = readLocalSec(); return !!(r && r.hash); },
+        syncFromServer: function (force) {
+            if (!isHost()) return Promise.resolve({ ok: false });
+            var uid = secUid();
+            if (!isOnlineRealSb()) { secServerChecked = true; return Promise.resolve({ ok: false, offline: true }); }
+            if (secSyncBusy && !force) return secSyncBusy;
+            secSyncBusy = Promise.resolve(sb.rpc('get_my_security_lock')).then(function (res) {
+                secSyncBusy = null;
+                if (!res || res.error) {
+                    // اگر تابع SQL هنوز در Supabase اجرا نشده، بدون شکست اجازه بده لوکال کار کند
+                    secServerChecked = true;
+                    return { ok: false, err: res && res.error };
+                }
+                var row = Array.isArray(res.data) ? res.data[0] : res.data;
+                secServerChecked = true;
+                secSyncedForUid = uid;
+                if (row && row.has_password && row.salt && row.hash) {
+                    // سرور مرجع واحد اکانت است ← فوراً روی همین گوشی هم برای آفلاین کش می‌شود
+                    writeLocalSec(row.salt, row.hash, true, row.updated_at);
+                    return { ok: true, hasPassword: true, fromServer: true };
+                }
+                // سرور هنوز رمزی ندارد: اگر این گوشی رمز لوکال سینک‌نشده دارد، به سرور بفرست تا همه یکی شوند
+                var loc = readLocalSec();
+                if (loc && loc.salt && loc.hash && !loc.synced) {
+                    return Promise.resolve(sb.rpc('set_my_security_lock', { p_salt: loc.salt, p_hash: loc.hash })).then(function (sr) {
+                        if (!sr || !sr.error) writeLocalSec(loc.salt, loc.hash, true, loc.updatedAt);
+                        return { ok: true, hasPassword: true, pushed: true };
+                    }, function () { return { ok: true, hasPassword: true }; });
+                }
+                return { ok: true, hasPassword: false };
+            }, function () {
+                secSyncBusy = null;
+                secServerChecked = true;
+                return { ok: false };
+            });
+            return secSyncBusy;
+        },
         setPassword: function (pw) {
-            // TODO(Supabase): ذخیرهٔ هش رمز امنیتی میزبان اصلی در سرور (جدول/Edge Function که مرحلهٔ بعد فرستاده می‌شود)
-            var salt = rnd(8); return hash(salt, pw).then(function (h) { ls('sx_sec_s', salt); ls('sx_sec_h', h); return { ok: true }; });
+            var salt = rnd(16);
+            return hash(salt, pw).then(function (h) {
+                writeLocalSec(salt, h, false);
+                if (!isOnlineRealSb()) return { ok: true, synced: false };
+                return Promise.resolve(sb.rpc('set_my_security_lock', { p_salt: salt, p_hash: h })).then(function (res) {
+                    if (!res || !res.error) {
+                        writeLocalSec(salt, h, true);
+                        return { ok: true, synced: true };
+                    }
+                    return { ok: true, synced: false, error: res.error };
+                }, function () { return { ok: true, synced: false }; });
+            });
         },
         verify: function (pw) {
-            // TODO(Supabase): تطبیق با رمز ذخیره‌شده در سرور
-            var salt = ls('sx_sec_s') || '', stored = ls('sx_sec_h'); if (!stored) return Promise.resolve({ ok: false });
-            return hash(salt, pw).then(function (h) { return { ok: h === stored }; });
+            // اگر آنلاین هستیم ابتدا آخرین نسخهٔ رمز اکانت را از سرور تازه کن (در صورت تغییر روی گوشی دیگر)
+            var pre = isOnlineRealSb() ? SS.syncFromServer(false) : Promise.resolve();
+            return pre.then(function () {
+                var loc = readLocalSec();
+                if (!loc || !loc.hash) return { ok: false };
+                return hash(loc.salt || '', pw).then(function (h) {
+                    if (h === loc.hash) return { ok: true };
+                    // سازگاری موقت با رمزهای قدیمی که با FNV-1a ذخیره شده بودند
+                    if (loc.hash.charAt(0) === 'f') {
+                        var s = (loc.salt || '') + '|' + pw, fnv = 2166136261;
+                        for (var i = 0; i < s.length; i++) { fnv ^= s.charCodeAt(i); fnv = Math.imul(fnv, 16777619); }
+                        if (('f' + (fnv >>> 0).toString(16)) === loc.hash) return { ok: true };
+                    }
+                    return { ok: false };
+                });
+            });
         },
         sendEmailCode: function (email) {
-            // TODO(Supabase): فراخوانی Edge Function ارسال کد تأیید به ایمیل
-            return Promise.resolve({ ok: true, demo: !SS.READY });
+            if (!SS.READY) return Promise.resolve({ ok: true, demo: true });
+            if (!isOnlineRealSb() || !sb.auth || typeof sb.auth.signInWithOtp !== 'function') {
+                return Promise.resolve({ ok: false, offline: true });
+            }
+            return Promise.resolve(sb.auth.signInWithOtp({ email: email, options: { shouldCreateUser: false } })).then(function (r) {
+                if (r && r.error) return { ok: false, error: r.error.message || 'error' };
+                return { ok: true, demo: false };
+            }, function (e) { return { ok: false, error: String(e) }; });
         },
         confirmEmailCode: function (email, code) {
-            // TODO(Supabase): بررسی کد در سرور. تا آن موقع فقط کد آزمایشی ۰۰۰۰۰۰ پذیرفته می‌شود.
-            return Promise.resolve({ ok: !SS.READY ? String(code) === '000000' : false });
+            if (!SS.READY) return Promise.resolve({ ok: String(code) === '000000' });
+            if (!isOnlineRealSb() || !sb.auth || typeof sb.auth.verifyOtp !== 'function') {
+                return Promise.resolve({ ok: false, offline: true });
+            }
+            var clean = String(code || '').replace(/[۰-۹]/g, function (d) { return String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)); }).replace(/\s+/g, '');
+            return Promise.resolve(sb.auth.verifyOtp({ email: email, token: clean, type: 'email' })).then(function (r) {
+                return { ok: !!(r && !r.error && r.data && r.data.user) };
+            }, function () { return { ok: false }; });
         }
     };
+    window.addEventListener('online', function () { setTimeout(function () { if (isHost()) SS.syncFromServer(true); }, 1500); });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden && isHost() && isOnlineRealSb()) SS.syncFromServer(false); });
+
     function pwModal(opts) {                       // تنظیم/تغییر رمز؛ opts.force = بدون دکمهٔ انصراف
         return new Promise(function (resolve) {
             modal('<h5><i class="fa-solid fa-key text-warning"></i>' + esc(tx('pwSetT')) + '</h5><p>' + esc(tx('pwSetD')) + '</p>' +
@@ -4846,6 +5337,7 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
                         var a = q('#sxm-p1').value, b = q('#sxm-p2').value;
                         if (a.length < 4) { q('#sxm-err').textContent = tx('pwShort'); m.shake(); return; }
                         if (a !== b) { q('#sxm-err').textContent = tx('pwDiff'); m.shake(); return; }
+                        var okBtn = q('#sxm-ok'); okBtn.disabled = true;
                         SS.setPassword(a).then(function () { m.close(); toast(tx('done'), 'ok'); resolve(true); });
                     };
                     setTimeout(function () { try { q('#sxm-p1').focus(); } catch (e) {} }, 350);
@@ -4866,7 +5358,11 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
                 });
         });
     }
-    function mailFlow() {                          // بازیابی/تغییر رمز با تأیید ایمیل (فقط UI + سرویس آماده)
+    function mailFlow() {                          // بازیابی/تغییر رمز اکانت با تأیید ایمیل واقعی Supabase
+        if (SS.READY && !isOnlineRealSb()) {
+            toast(lang() === 'en' ? 'Password recovery by email requires internet.' : (lang() === 'ar' ? 'تغيير كلمة السر بالبريد يتطلب الإنترنت.' : 'تغییر رمز امنیتی با تأیید ایمیل فقط در حالت آنلاین ممکن است.'), 'err');
+            return;
+        }
         var em = ''; try { em = (currentUser && currentUser.email) || ''; } catch (e) {}
         modal('<h5><i class="fa-solid fa-envelope-circle-check text-info"></i><span id="sxm-t">' + esc(tx('mailT')) + '</span></h5><p id="sxm-d">' + esc(tx('mailD')) + '</p>' +
             (SS.READY ? '' : '<div class="sxm-demo">' + esc(tx('demo')) + '</div>') +
@@ -4877,13 +5373,22 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
                 q('#sxm-no').onclick = function () { m.close(); };
                 q('#sxm-ok').onclick = function () {
                     var v = q('#sxm-in').value.trim(); q('#sxm-err').textContent = '';
+                    var okBtn = q('#sxm-ok');
                     if (step === 1) {
                         if (!/^\S+@\S+\.\S+$/.test(v) || (em && v.toLowerCase() !== em.toLowerCase())) { q('#sxm-err').textContent = tx('mailBad'); m.shake(); return; }
-                        mail = v; SS.sendEmailCode(v).then(function () {
-                            step = 2; q('#sxm-d').textContent = tx('codeD'); var i = q('#sxm-in'); i.type = 'text'; i.value = ''; i.placeholder = tx('code'); i.inputMode = 'numeric'; i.maxLength = 6; q('#sxm-ok').textContent = tx('verify'); i.focus();
+                        mail = v; okBtn.disabled = true;
+                        SS.sendEmailCode(v).then(function (r) {
+                            okBtn.disabled = false;
+                            if (!r || !r.ok) { q('#sxm-err').textContent = (r && r.error) || tx('mailBad'); m.shake(); return; }
+                            step = 2; q('#sxm-d').textContent = tx('codeD'); var i = q('#sxm-in'); i.type = 'text'; i.value = ''; i.placeholder = tx('code'); i.inputMode = 'numeric'; i.maxLength = 10; okBtn.textContent = tx('verify'); i.focus();
                         });
                     } else {
-                        SS.confirmEmailCode(mail, v).then(function (r) { if (r.ok) { m.close(); setTimeout(function () { pwModal({}); }, 380); } else { q('#sxm-err').textContent = tx('badCode'); m.shake(); } });
+                        okBtn.disabled = true;
+                        SS.confirmEmailCode(mail, v).then(function (r) {
+                            okBtn.disabled = false;
+                            if (r && r.ok) { m.close(); setTimeout(function () { pwModal({}); }, 380); }
+                            else { q('#sxm-err').textContent = tx('badCode'); m.shake(); }
+                        });
                     }
                 };
             });
@@ -4942,13 +5447,23 @@ window.SAYRA_MAP={"region":[42.0,20.0,66.0,41.0],"S":10000,"world":[[-3,-714990,
             if (openUntil[id] <= Date.now()) { delete openUntil[id]; [].forEach.call(document.querySelectorAll('[data-pbc="' + id + '"]'), function (b) { b.classList.remove('open'); var i = b.querySelector('.sx-pbc-in'); if (i) { i.setAttribute('inert', ''); i.setAttribute('aria-hidden', 'true'); } }); }
         });
     }, 5000);
-    // روز اول (بلافاصله بعد از نصب): میزبان اصلی رمز امنیتی را تنظیم می‌کند
-    var firstAsked = false;
+    // همگام‌سازی یکپارچهٔ رمز امنیتی اکانت با سرور پیش از هرگونه درخواست تنظیم رمز
+    var firstAsked = false, initSyncStarted = false;
     setInterval(function () {
-        if (firstAsked || SS.has() || !isHost()) return;
-        var sh = $('app-shell'); if (!sh || sh.offsetParent === null || document.querySelector('.sxm-ov')) return;
-        firstAsked = true; pwModal({ force: true });
-    }, 2500);
+        if (!isHost()) return;
+        var sh = $('app-shell'); if (!sh || sh.offsetParent === null) return;
+        var uid = secUid();
+        if (!initSyncStarted || (uid && secSyncedForUid !== uid && isOnlineRealSb())) {
+            initSyncStarted = true;
+            SS.syncFromServer(true);
+            return;
+        }
+        if (firstAsked || !SS.serverChecked() || SS.has() || document.querySelector('.sxm-ov')) return;
+        // فقط وقتی آنلاین هستیم و سرور تأیید کرده این اکانت هنوز رمز امنیتی ندارد، یک بار بپرس
+        if (!isOnlineRealSb()) return;
+        firstAsked = true;
+        pwModal({ force: true });
+    }, 2000);
 
     // ====================================================================== ۶) تنظیمات سیستم: ۳ تب
     var tabIdx = 0, builtTabs = false;
